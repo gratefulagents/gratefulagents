@@ -14,7 +14,7 @@ use tokio::time::{Duration, sleep};
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{Slack, code, context, field, read};
+use super::{Slack, code, context, field, read, views};
 use crate::runs::{self, Tx};
 
 #[derive(FromRow)]
@@ -56,7 +56,7 @@ impl Slack<'_> {
         let start = if self.repos.is_empty() {
             "Each new run starts in an empty folder. You can ask me to clone a repository in your message."
         } else {
-            "Use `repo=team/api` or `branch=main` to choose a checkout. Use `!changes` to review changes or `!link RUN_ID` in a DM to connect a run."
+            "Choose New run in Home to pick a repository and branch. Use `!changes` to review changes or `!link RUN_ID` in a DM to connect a run."
         };
         let mut help = format!(
             "Send a task, then reply in its thread to steer the run. {start}\n\
@@ -415,6 +415,12 @@ impl Slack<'_> {
             None
         };
         match cmd {
+            "!help" if direct => {
+                let text = self.help();
+                let blocks = views::guide(&text, self.kit_project());
+                self.web.post(channel, dest, &text, blocks).await?;
+                return Ok(());
+            }
             "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {

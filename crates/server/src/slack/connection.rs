@@ -609,12 +609,13 @@ pub(crate) async fn save(
     let new = row.sealed.is_none();
     replace(server, id, version, Some(&saved)).await?;
     if new {
-        let name = own.map(|own| own.title());
+        let name = own.zip(id).map(|(own, id)| (id.to_string(), own.title()));
         // The connection is saved whether or not this arrives.
         tokio::spawn(async move {
             let config = saved.config;
             let repo = config.repos.first().map_or("", String::as_str);
-            let project = name.as_deref().map(|title| slack_kit::Project {
+            let project = name.as_ref().map(|(id, title)| slack_kit::Project {
+                id,
                 title,
                 conversation: config.conversation,
             });

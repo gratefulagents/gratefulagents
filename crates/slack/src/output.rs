@@ -4,7 +4,9 @@ use api::{Run, Status};
 use runner_core::event::{Event, ToolStatus};
 use serde_json::{Value, json};
 
-use crate::{Project, Web, button, escaped, field, identifier, literal, on_repository, sensitive};
+use crate::{
+    Project, Web, button, escaped, field, identifier, literal, on_repository, sensitive, views,
+};
 
 /// Open the owner's DM with a new connection, so that there is something to
 /// answer. A user ID instead of the DM's own can reach Slackbot's.
@@ -20,26 +22,43 @@ pub async fn welcome(
         .await?;
     let dm = field(&dm["channel"], "id");
     anyhow::ensure!(identifier(dm, "D"), "Could not open the owner's Slack DM");
-    let start = if let Some(project) = project.filter(|p| p.conversation) {
+    let start = if let Some(project) = project {
         project.hint().to_owned()
     } else if repo.is_empty() {
-        "Send me a task here. Each run starts in an empty folder. To work on a repository, ask me to clone it and include the URL.".into()
+        "Each run starts in an empty folder. To work on a repository, ask me to clone it and include the URL.".into()
     } else {
         format!(
-            "Send me a task here and I’ll work on *{}*. To look around first, try: `Explain the main parts of this repository. Don't change any files.`",
+            "Send a task here to work in *{}*, or choose New run to pick a repository and branch.",
             escaped(repo)
         )
     };
     let whose = project.map_or_else(String::new, |p| format!(" for *{}*", escaped(p.title)));
-    let more = match project {
-        Some(project) if !project.conversation => format!("\n{}", project.hint()),
-        _ => String::new(),
-    };
     let text = format!(
-        "gratefulagents is connected to your {place}{whose}. {start}\nReply in its thread to steer it. Send `!help` to see what else I can do.{more}"
+        "gratefulagents is connected to your {place}{whose}. {start}\nReply in the thread to continue. You can also find these buttons in Home."
     );
-    web.post(dm, "", &text, vec![]).await?;
+    web.post(dm, "", &text, views::guide(&text, project))
+        .await?;
     Ok(())
+}
+
+/// A form, unlike a DM, has no message to reply to yet.
+pub async fn project_thread(
+    web: &Web,
+    im: &str,
+    project: Project<'_>,
+    task: &str,
+) -> anyhow::Result<String> {
+    let title = format!("{} · Project conversation", project.title);
+    web.post(
+        im,
+        "",
+        &escaped(&format!("{title}\n{task}")),
+        vec![
+            json!({"type":"context","elements":[literal(&title)]}),
+            json!({"type":"section","text":literal(task)}),
+        ],
+    )
+    .await
 }
 
 pub fn final_text(events: &[(i64, Event)]) -> Option<(i64, &str)> {
@@ -89,10 +108,10 @@ pub fn feedback(run: &Run, seq: i64, private: bool) -> Vec<Value> {
         "positive_button":{"text":literal("Helpful"),"value":format!("{}:{seq}:yes",run.id)},
         "negative_button":{"text":literal("Not helpful"),"value":format!("{}:{seq}:no",run.id)}}]}),
     ];
-    if private && !on_repository(run) {
-        blocks.push(json!({"type":"actions","elements":[button("resume","Follow up",&run.id)]}));
-    } else if private {
-        blocks.push(json!({"type":"actions","elements":[button("changes","Review changes",&run.id),button("resume","Follow up",&run.id),button("test","Run tests",&run.id),button("pr","Draft PR",&run.id)]}));
+    if private && on_repository(run) {
+        blocks.push(
+            json!({"type":"actions","elements":[button("changes","Review changes",&run.id)]}),
+        );
     }
     blocks
 }
@@ -223,9 +242,22 @@ mod tests {
                 button("resume", "Steer", "run")
             ])
         );
+        assert_eq!(feedback(&run, 1, true).len(), 1);
+    }
+
+    #[test]
+    fn private_answers_offer_the_diff_without_suggesting_tasks() {
+        let run: Run = serde_json::from_value(json!({
+            "id":"run", "title":"Fix login", "repo":"acme/site", "branch":"main",
+            "model":"gpt-test", "status":"done", "updated_at":0
+        }))
+        .unwrap();
+        assert_eq!(feedback(&run, 1, false).len(), 1);
+        let blocks = feedback(&run, 1, true);
+        assert_eq!(blocks.len(), 2);
         assert_eq!(
-            feedback(&run, 1, true)[1]["elements"],
-            json!([button("resume", "Follow up", "run")])
+            blocks[1]["elements"],
+            json!([button("changes", "Review changes", "run")])
         );
     }
 

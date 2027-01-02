@@ -936,17 +936,15 @@ fn example(cx: &App) -> Div {
             .child(theme::icon(IconName::Check, cx).text_color(theme.success))
             .child(theme::note(cx).line_height(px(17.)).child(what))
     };
-    let button = |label: &'static str| {
-        div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.input)
-            .text_size(theme::SMALL)
-            .line_height(px(17.))
-            .child(label)
-    };
+    let review = div()
+        .self_start()
+        .px_2()
+        .py_0p5()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.input)
+        .text_size(theme::SMALL)
+        .child("Review changes");
     let steps = v_flex()
         .gap(px(4.))
         .child(step("Find the failing sign-in test"))
@@ -958,15 +956,7 @@ fn example(cx: &App) -> Div {
         .child(words(
             "The redirect ran before the session was saved. It waits now, and all tests pass.",
         ))
-        .child(
-            h_flex()
-                .gap(px(8.))
-                .flex_wrap()
-                .child(button("Review changes"))
-                .child(button("Follow up"))
-                .child(button("Run tests"))
-                .child(button("Draft PR")),
-        );
+        .child(review);
     let thread = theme::card(cx)
         .p(px(16.))
         .gap(px(16.))

@@ -322,6 +322,77 @@ async fn an_archived_projects_slack_rests_and_goes_before_the_project_does() -> 
 }
 
 #[tokio::test]
+async fn home_can_start_the_project_conversation_or_pick_a_repository() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    let workspaces = [
+        at("https://github.com/team/api", "develop"),
+        at("https://github.com/team/web", "release/2"),
+    ];
+    let id = project(&test.client().await?, "Acme", &workspaces).await?;
+    test.settings.project = Own::find(&test.server, id.parse()?).await?;
+    test.settings.config.branch.clear();
+    let slack = test.connect().await?;
+    slack.home().await?;
+    let home = &test.calls("views.publish")[0]["view"];
+    let buttons = &home["blocks"][3]["elements"];
+    let open = async |button: &Value| -> Result<Value> {
+        let click = interaction(json!({"type":"block_actions", "view":home,
+            "trigger_id":"open", "actions":[button]}));
+        assert!(slack.accept(&click, &mut json!({})).await?);
+        slack.open(click["payload"].clone()).await?;
+        Ok(test.calls("views.open").pop().unwrap()["view"].take())
+    };
+
+    let mut view = open(&buttons[1]).await?;
+    assert_eq!(view["callback_id"], "project");
+    assert_eq!(view["private_metadata"], id);
+    view["id"] = json!("V1");
+    view["state"] = json!({"values":{"task":{"value":{"value":"Ready to ship?"}}}});
+    let form = interaction(json!({"type":"view_submission", "view":view}));
+    for _ in 0..2 {
+        slack.accept(&form, &mut json!({})).await?;
+    }
+    let lane: String = sqlx::query_scalar("SELECT lane FROM slack_inbox WHERE delivery='view:V1'")
+        .fetch_one(&test.server.0.pool)
+        .await?;
+    assert_eq!(lane, slack.lead_lane());
+    drain(&slack).await?;
+    let lead = slack.lead().await?.context("no conversation")?;
+    let link = slack.link(lead).await?.context("no thread")?;
+    assert_eq!(link.channel, "D1");
+    assert_eq!(slack.spoken(&link.thread).await?, Some(id.parse()?));
+    assert_eq!(test.calls("chat.postMessage").len(), 1);
+
+    let view = open(&buttons[0]).await?;
+    assert_eq!(
+        view["blocks"][0]["element"]["options"][1]["value"],
+        "team/web"
+    );
+
+    let shortcut =
+        interaction(json!({"type":"shortcut", "callback_id":"new", "trigger_id":"compose"}));
+    assert!(slack.accept(&shortcut, &mut json!({})).await?);
+    slack.open(shortcut["payload"].clone()).await?;
+    let mut view = test.calls("views.open").pop().unwrap()["view"].take();
+    assert_eq!(view["callback_id"], "compose");
+    let repo = &view["blocks"][0]["element"]["options"][2];
+    assert_eq!(repo["value"], "run:team/web");
+    let values = json!({"repo":{"value":{"selected_option":repo}},
+        "branch":{"value":{"value":null}}, "task":{"value":{"value":"Fix menu"}}});
+    view["id"] = json!("V2");
+    view["state"] = json!({"values":values});
+    let form = interaction(json!({"type":"view_submission", "view":view}));
+    slack.accept(&form, &mut json!({})).await?;
+    drain(&slack).await?;
+    let runs = test.server.runs().await?;
+    assert_eq!(runs.len(), 2);
+    let run = runs.iter().find(|r| !r.coordinator).context("no run")?;
+    assert_eq!(run.repo, "https://github.com/team/web");
+    assert_eq!(run.branch, "release/2");
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_that_is_for_the_conversation_reaches_it_in_order() -> Result<()> {
     let mut test = Fixture::new().await?;
     let id = project(&test.client().await?, "Acme", &[]).await?;

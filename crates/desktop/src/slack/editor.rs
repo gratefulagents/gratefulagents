@@ -984,12 +984,12 @@ impl Editor {
         };
         let about = match self.conversation {
             true => {
-                "It knows the project’s runs and can start more. Begin a DM with !new to start a \
-                 run yourself."
+                "The conversation can check on runs and start more. To pick a repository yourself, \
+                 choose New run in Slack Home."
             }
             false => {
-                "Each DM starts a run of its own. Begin one with !project to talk to the \
-                 conversation instead."
+                "Each new DM starts a separate run. To talk about the whole project, choose \
+                 Project conversation in Slack Home."
             }
         };
         let works_row = settings::row()

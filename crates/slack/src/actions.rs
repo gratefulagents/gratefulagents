@@ -24,6 +24,7 @@ fn invalid(ack: &mut Value, block: &str, why: &str) -> Interaction {
 pub fn interactive(
     config: &Config,
     repos: &[String],
+    project: Option<&str>,
     im: &str,
     p: &Value,
     ack: &mut Value,
@@ -60,10 +61,42 @@ pub fn interactive(
                 return invalid(ack, "task", "Write a message first.");
             }
             let mut body = json!({"type":callback,"value":meta,"task":task});
+            let selected = field(&values["repo"]["value"]["selected_option"], "value");
+            let mut branch = field(&values["branch"]["value"], "value").trim();
             match callback {
-                "new" => {
-                    let repo = field(&values["repo"]["value"]["selected_option"], "value");
-                    let branch = field(&values["branch"]["value"], "value").trim();
+                "project" | "compose" if project != Some(meta) => {
+                    return invalid(
+                        ack,
+                        "task",
+                        "This Slack app is no longer connected to that project. Open Home to choose again.",
+                    );
+                }
+                "project" => (),
+                "compose" if selected == "project" => {
+                    if !branch.is_empty() {
+                        return invalid(
+                            ack,
+                            "branch",
+                            "Clear the branch or choose a new run. The project conversation doesn’t use a branch.",
+                        );
+                    }
+                    body["type"] = json!("project");
+                }
+                "new" | "compose" => {
+                    let repo = if callback == "compose" {
+                        let Some(repo) = selected.strip_prefix("run:") else {
+                            return invalid(ack, "repo", "Choose where to send your message.");
+                        };
+                        if !repo.is_empty() && branch.is_empty() {
+                            branch = &config.branch;
+                        }
+                        body["type"] = json!("new");
+                        body["value"] = json!("");
+                        body["project"] = json!(meta);
+                        repo
+                    } else {
+                        selected
+                    };
                     if config.repos.is_empty() {
                         if !repo.is_empty() || !branch.is_empty() {
                             return invalid(
@@ -87,7 +120,7 @@ pub fn interactive(
                     body["branch"] = json!(branch);
                     let source = field(&values["source"]["value"], "value").trim();
                     if !source.is_empty() {
-                        if !can_use(config, im, &config.owner, meta) {
+                        if callback != "new" || !can_use(config, im, &config.owner, meta) {
                             return invalid(ack, "source", "This channel is no longer connected.");
                         }
                         if sensitive(source) {
@@ -119,12 +152,13 @@ pub fn interactive(
                 return Interaction::Ignore;
             }
             match action {
-                "new" | "changes" | "resume" | "test" | "pr" => return Interaction::Open,
+                "new" | "changes" | "resume" => return Interaction::Open,
+                "project" if project == Some(value) => return Interaction::Open,
                 "edit" if in_dm => return Interaction::Open,
                 "dismiss_run" if in_dm && !field(&p["container"], "message_ts").is_empty() => (),
                 "allow" | "deny" | "publish" | "dismiss" | "accept_task" | "reject_task"
                     if in_dm => {}
-                "stop" | "status" | "refresh" | "feedback" => (),
+                "stop" | "refresh" | "feedback" => (),
                 _ => return Interaction::Ignore,
             }
             let ts = field(a, "action_ts");
@@ -173,6 +207,92 @@ mod tests {
     }
 
     #[test]
+    fn only_the_owner_can_message_the_project_the_form_was_opened_for() {
+        let config = config();
+        let send = |project: Option<&str>, p: &Value, ack: &mut Value| {
+            interactive(&config, &[], project, "D1", p, ack)
+        };
+        let mut click = json!({
+            "type":"block_actions", "team":{"id":"T1"}, "user":{"id":"U1"},
+            "channel":{"id":"C1"}, "actions":[{"action_id":"project", "value":"acme"}]
+        });
+        let own = Some("acme");
+        assert_eq!(send(own, &click, &mut json!({})), Interaction::Ignore);
+        click["channel"]["id"] = json!("D1");
+        assert_eq!(send(own, &click, &mut json!({})), Interaction::Open);
+        assert_eq!(send(None, &click, &mut json!({})), Interaction::Ignore);
+        let mut form = json!({
+            "type":"view_submission", "team":{"id":"T1"}, "user":{"id":"U1"},
+            "view":{"id":"V1", "callback_id":"project", "private_metadata":"acme",
+                "state":{"values":{"task":{"value":{"value":" How is it going? "}}}}}
+        });
+        for project in [None, Some("other")] {
+            let mut ack = json!({});
+            assert_eq!(send(project, &form, &mut ack), Interaction::Ignore);
+            assert!(ack["payload"]["errors"]["task"].is_string());
+        }
+        assert_eq!(
+            send(own, &form, &mut json!({})),
+            Interaction::Job {
+                key: "view:V1".into(),
+                body: json!({"type":"project","value":"acme","task":"How is it going?"}),
+            }
+        );
+        form["user"]["id"] = json!("U2");
+        assert_eq!(send(own, &form, &mut json!({})), Interaction::Ignore);
+        form["user"]["id"] = json!("U1");
+        for bad in [" ", "token=example"] {
+            form["view"]["state"]["values"]["task"]["value"]["value"] = json!(bad);
+            let mut ack = json!({});
+            assert_eq!(send(own, &form, &mut ack), Interaction::Ignore);
+            assert!(ack["payload"]["errors"]["task"].is_string());
+        }
+    }
+
+    #[test]
+    fn shortcut_uses_the_selected_destination_not_the_dm_default() {
+        let mut config = config();
+        config.branch = "HEAD".into();
+        config.repos = vec!["/work/web".into(), "/work/project".into()];
+        let repos = ["web".into(), "project".into()];
+        let choose = |selection: &str, branch: &str, project| {
+            let p = json!({
+                "type":"view_submission", "team":{"id":"T1"}, "user":{"id":"U1"},
+                "view":{"id":"V1", "callback_id":"compose", "private_metadata":"p1",
+                    "state":{"values":{
+                        "task":{"value":{"value":"Check login"}},
+                        "repo":{"value":{"selected_option":{"value":selection}}},
+                        "branch":{"value":{"value":branch}}
+                    }}
+                }
+            });
+            interactive(&config, &repos, project, "D1", &p, &mut json!({}))
+        };
+        let own = Some("p1");
+        assert_eq!(
+            choose("project", "", own),
+            Interaction::Job {
+                key: "view:V1".into(),
+                body: json!({"type":"project", "value":"p1", "task":"Check login"}),
+            }
+        );
+        for (input, branch) in [("", "HEAD"), ("release", "release")] {
+            assert_eq!(
+                choose("run:project", input, own),
+                Interaction::Job {
+                    key: "view:V1".into(),
+                    body: json!({"type":"new", "value":"", "project":"p1", "task":"Check login",
+                    "repo":"project", "branch":branch}),
+                }
+            );
+        }
+        assert_eq!(choose("project", "main", own), Interaction::Ignore);
+        assert_eq!(choose("run:other", "", own), Interaction::Ignore);
+        assert_eq!(choose("run:web", "", Some("p2")), Interaction::Ignore);
+        assert_eq!(choose("project", "", None), Interaction::Ignore);
+    }
+
+    #[test]
     fn a_task_alone_starts_a_run_only_when_no_repositories_are_configured() {
         let mut config = config();
         let mut p = json!({
@@ -182,7 +302,7 @@ mod tests {
             }
         });
         let send = |config: &Config, p: &Value| {
-            interactive(config, &config.repos, "D1", p, &mut json!({}))
+            interactive(config, &config.repos, None, "D1", p, &mut json!({}))
         };
         assert_eq!(
             send(&config, &p),
@@ -230,7 +350,7 @@ mod tests {
         });
         let mut ack = json!({});
         assert_eq!(
-            interactive(&config, &repos, "D1", &p, &mut ack),
+            interactive(&config, &repos, None, "D1", &p, &mut ack),
             Interaction::Ignore
         );
         assert_eq!(
@@ -241,7 +361,7 @@ mod tests {
         );
         config.channels.push("C1".into());
         assert_eq!(
-            interactive(&config, &repos, "D1", &p, &mut json!({})),
+            interactive(&config, &repos, None, "D1", &p, &mut json!({})),
             Interaction::Job {
                 key: "view:V1".into(),
                 body: json!({"type":"new", "value":"C1", "repo":"api", "branch":"main",
@@ -260,12 +380,12 @@ mod tests {
         });
         let mut ack = json!({});
         assert_eq!(
-            interactive(&config, &[], "D1", &p, &mut ack),
+            interactive(&config, &[], None, "D1", &p, &mut ack),
             Interaction::Ignore
         );
         p["channel"]["id"] = json!("D1");
         assert_eq!(
-            interactive(&config, &[], "D1", &p, &mut ack),
+            interactive(&config, &[], None, "D1", &p, &mut ack),
             Interaction::Job {
                 key: "action:accept_task:2.0".into(),
                 body: json!({"type":"accept_task", "value":"42", "message_ts":"1.0", "channel":"D1"}),
@@ -273,7 +393,7 @@ mod tests {
         );
         p["user"]["id"] = json!("U2");
         assert_eq!(
-            interactive(&config, &[], "D1", &p, &mut ack),
+            interactive(&config, &[], None, "D1", &p, &mut ack),
             Interaction::Ignore
         );
     }

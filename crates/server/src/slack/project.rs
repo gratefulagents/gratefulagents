@@ -53,6 +53,7 @@ impl Slack<'_> {
     /// The project as Slack is told of it.
     pub(super) fn kit_project(&self) -> Option<slack_kit::Project<'_>> {
         self.project.as_ref().map(|own| slack_kit::Project {
+            id: &own.listing.id,
             title: &own.title,
             conversation: self.config.conversation,
         })

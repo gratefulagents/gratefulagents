@@ -4,6 +4,14 @@ Use Slack with **This Mac** or **Cloud**. Each can have one connection for all r
 
 Start with the owner's DM with the bot. [Draft runs from personal DMs and mentions](#draft-runs-from-personal-dms-and-mentions), channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
 
+## Choose where to send a message
+
+In Slack’s message composer, open **Shortcuts** and search for **Message gratefulagents**. In [a project’s own Slack](#give-a-project-its-own-slack), use **Send to** to choose **Project conversation** or start a **New run** in one of its repositories. Leave the branch blank to use the project’s default for that repository. Outside a project the shortcut opens **New run** directly.
+
+You can also choose **New run** or **Project conversation** in the app’s **Home** tab or the bot’s welcome and help DMs. Replies come to your DMs. Reply in the thread to continue. Picking a destination once doesn’t change where ordinary DMs go.
+
+**Existing Slack apps:** The shortcut still works under its old name, **New gratefulagents run**. To rename it and remove the old starter suggestions, update `features.shortcuts` and `features.agent_view` in your [Slack app manifest](../deploy/slack-manifest.yaml). No new permissions are needed.
+
 ## Connect from the Mac
 
 Open **gratefulagents → Settings…** (⌘,) **→ Integrations**. Choose **This Mac** or **Cloud**, then **Connect Slack**. Each shows how its own connection is doing. Check **Accounts** and try a run at that destination first.
@@ -24,7 +32,7 @@ Setup is a checklist with one step open at a time. **Change** reopens a finished
    - **Also use it in channels** is optional. Without it the app answers in your DMs only. Invite the bot to a channel first, then **Refresh channels** and tick it, or type its ID. With more than one repository, each ticked channel shows the one its runs work in: choose another there. gratefulagents verifies membership and rejects externally shared channels on save. Answers in channels are drafts for your private review unless you choose otherwise. On Cloud without **Send as yourself**, you can also choose which teammates can ask for work.
    - **More options** has the branch, model, reasoning effort, thread timeout, Slack Code and the user token for `!search`. Choose a model from the accounts signed in at this destination, or type its ID. **Refresh** in the list checks the providers again. Choose a reasoning level for that model or **Model default** to leave it up to the provider.
 
-Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try and answers there from then on.
+Choose **Connect Slack**. gratefulagents sends you a DM with the same choices as **Home**.
 
 **Edit settings** lets you rotate tokens and change access without restarting. It opens on what you are most likely to change. Tokens are under **Replace tokens**, where an empty field keeps the saved one. The owner’s user token for `!search` is under **New runs**. This Mac stores Slack tokens and the inbox encryption key in an [owner-only file](../PROVIDERS.md#credentials-on-this-mac), separate from the database. Cloud encrypts its settings with `GRATEFUL_TOKEN_KEY`. Neither returns saved tokens to the form.
 
@@ -41,7 +49,7 @@ A project can have a Slack app of its own, also in another Slack workspace. What
 Open the project and choose **Workspaces → Slack settings…**, or pick the project under **Use it for** in **Settings → Integrations**. Set it up [as above](#connect-from-the-mac). Only step 5 differs: you don’t choose folders or repositories. Runs work on those the project has, or in an empty folder if it has none. On Cloud, each repository starts from the branch chosen in the project. An older server doesn’t offer this.
 
 - **Runs are in the project.** They get its notes and the connectors you chose for it. They can look up the project’s earlier runs on the same folder or repository. An answer may quote these, also in a channel.
-- **Talk to the project’s conversation.** DM `!project What needs my attention?` It’s the same conversation as in the app. It goes on in the thread you last wrote to it in, and tells you there when work it gave out ends. Turn on **Send my DMs to the project conversation** to have every new DM go to it. `!new TASK` then starts a run.
+- **Project conversation** opens the same conversation as in the app. It replies in the thread you last wrote to it in, including when work it gave out ends. Turn on **Send my DMs to the project conversation** to have every new DM go to it. You can still choose **New run** to start a run yourself.
 - **Send as yourself** is a [sign-in](#use-slack-from-a-run-in-gratefulagents) of its own for each connection. Runs in the project, also those you start in the app, use the project’s and never the other one.
 
 **Move a connection you already have** with **Use it for…** beside **Edit settings**. Its app, tokens and sign-in go along. Folders or repositories it works on join the project, unless they are in another one. Threads about other projects stop there. You can then connect another Slack for all other runs. In the same way a project’s Slack can go to another project or be used for all other runs again.
@@ -101,12 +109,9 @@ The bot still delivers the run’s answer. In a channel, your usual draft or dir
 
 **With a default repository:**
 
-1. DM gratefulagents: `Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.` This uses the default repository. To choose another, add `repo=api branch=main` for a local folder named `api`, or `repo=acme/api branch=main` for Cloud. Use **New run** in Home for folder names with spaces. Attach a screenshot or a small log if useful.
+1. In **Home**, choose **New run**, pick the repository and base branch, and enter a task: `Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.`
 2. Reply **in that thread**: `It only happens after the reset link expires.` The runner picks up the correction at the next opportunity. You can stop it without losing the run.
-3. Open **Review changes**. Add a follow-up in the diff, or use **Run tests**. gratefulagents sends permission requests privately when the normal reviewer needs you.
-4. Choose **Draft PR**. Review the instructions, then send them. The agent uses the normal GitHub review path, not a separate Slack token. Ask for the PR URL in the final answer. Check the thread or **Home** and watch your DMs for check results. Reply in the run's thread to address a failure.
-
-**Run tests** and **Draft PR** open editable requests. They don't immediately execute a command, push, or merge. A submitted request can authorize real work with the installation's credentials.
+3. Open **Review changes**. Add a follow-up in the diff or reply in the thread. gratefulagents sends permission requests privately when the normal reviewer needs you.
 
 ## Alternative: manage Slack in the deployment
 
@@ -162,11 +167,11 @@ The chart injects these into the **server only**. Without Helm, use the environm
 
 ## In Slack
 
-**Start or continue.** A new top-level DM or `@gratefulagents` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current workspace. Use a separate thread for parallel work.
+**Start or continue.** By default, a new top-level DM or `@gratefulagents` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current workspace. Use a separate thread for parallel work.
 
-**Home.** The owner sees up to ten Slack runs, active ones first, with thread links, status, a draft count and any attached repository, branch and PRs. Choose **New run** to enter a task and, if configured, pick the repository and base branch. Use **Steer** or **Resume** to send instructions, **Stop** to interrupt, or **DM me an update** to recover a pending decision. Resuming a run displaced by a newer one opens a fresh private thread. Check the destination shown on follow-up forms for channel runs.
+**Home.** The owner sees up to ten Slack runs, active ones first, with thread links, status, a draft count and any attached repository, branch and PRs. Use **Steer** or **Resume** to send instructions, **Review changes** to see the diff, or **Stop** to interrupt. Resuming a run displaced by a newer one opens a fresh private thread. Check the destination shown on follow-up forms for channel runs.
 
-**Shortcuts.** **New gratefulagents run** opens the same form anywhere in Slack. **Work on this privately** on a message in an allowed channel opens a task form with the message in a separate, editable background field. Check both fields before submitting. The new run goes to your DM, not the original channel.
+**Message shortcut.** **Work on this privately** on a message in an allowed channel opens a task form with the message in a separate, editable background field. Check both fields before submitting. The new run goes to your DM, not the original channel.
 
 | Send | What happens |
 | --- | --- |

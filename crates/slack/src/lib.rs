@@ -20,20 +20,19 @@ pub use web::Web;
 /// The project a connection is for, if it is for one alone.
 #[derive(Clone, Copy)]
 pub struct Project<'a> {
+    pub id: &'a str,
     pub title: &'a str,
     /// Whether the owner's DMs go to its conversation.
     pub conversation: bool,
 }
 
 impl Project<'_> {
-    /// How the owner reaches the conversation.
+    /// What happens if the owner types a DM instead of choosing a button.
     pub fn hint(&self) -> &'static str {
         match self.conversation {
-            true => {
-                "Messages here go to the project’s conversation, which knows its runs and can start more. Send `!new TASK` to start a run yourself."
-            }
+            true => "New DMs go to the project conversation. It can check on runs and start more.",
             false => {
-                "Send `!project MESSAGE` to talk to the project’s conversation, which knows its runs and can start more."
+                "New DMs start separate runs. Use Project conversation to talk about the whole project."
             }
         }
     }

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use api::{Run, Status};
 use serde_json::{Value, json};
 use slack_kit::actions::{self, Interaction};
-use slack_kit::output::problem;
+use slack_kit::output::{problem, project_thread};
 use slack_kit::{button, code, context, escaped, field, identifier, literal, sensitive, views};
 use uuid::Uuid;
 
@@ -49,7 +49,8 @@ impl Local {
     }
 
     pub(super) async fn interactive(&self, p: &Value, ack: &mut Value) -> Result<bool> {
-        match actions::interactive(&self.config, &self.aliases(), &self.im, p, ack) {
+        let project = self.kit_project().map(|p| p.id);
+        match actions::interactive(&self.config, &self.aliases(), project, &self.im, p, ack) {
             Interaction::Ignore => (),
             Interaction::Open => return Ok(true),
             Interaction::Job { key, body } => {
@@ -64,6 +65,7 @@ impl Local {
                         .bind(&self.key).bind(value.parse::<i64>()?).fetch_optional(self.pool()).await?,
                     "refresh" => Some("home".into()),
                     "new" => Some(key.clone()),
+                    "project" => Some(self.lead_lane()),
                     _ => match value.split(':').next().unwrap_or_default() {
                         id if self.lead().await?.as_deref() == Some(id) => Some(self.lead_lane()),
                         id => self.link(id).await?.map(|l| format!("{}:{}", l.channel, l.thread)),
@@ -96,7 +98,13 @@ impl Local {
         let value = field(a, "value");
         let view = match field(a, "action_id") {
             "edit" => return self.edit(value.parse()?, trigger).await,
-            "resume" | "changes" | "test" | "pr" => {
+            _ if p["type"] == "shortcut" && self.project.is_some() => views::compose(
+                self.kit_project().context("No project")?,
+                &self.aliases(),
+                self.base(),
+            ),
+            "project" => views::conversation(self.kit_project().context("No project")?),
+            "resume" | "changes" => {
                 let (link, run) = self.owned(value).await?;
                 if a["action_id"] == "changes" {
                     if run.repo.is_empty() {
@@ -128,13 +136,6 @@ impl Local {
                     return Ok(());
                 }
                 let mut view = views::resume(&run);
-                if let Some(text) = match field(a, "action_id") {
-                    "test" => Some(code::TESTS),
-                    "pr" => Some(code::PR),
-                    _ => None,
-                } {
-                    view["blocks"][2]["element"]["initial_value"] = json!(text);
-                }
                 self.audience(&mut view, &link);
                 view
             }
@@ -184,7 +185,18 @@ impl Local {
         let task = field(job, "task");
         match action {
             "invalid_code_task" => return self.dm(code::INVALID_TASK).await,
+            "project" => {
+                let project = self
+                    .kit_project()
+                    .filter(|p| p.id == value)
+                    .context("Project changed")?;
+                let thread = project_thread(&self.web, &self.im, project, task).await?;
+                self.tell(id, &thread, &thread, task.into()).await?;
+            }
             "new" => {
+                if let Some(project) = job["project"].as_str() {
+                    ensure!(self.kit_project().is_some_and(|p| p.id == project));
+                }
                 let repo = field(job, "repo");
                 let branch = field(job, "branch");
                 let checkout = self.checkout(repo, branch).map_err(anyhow::Error::msg)?;
