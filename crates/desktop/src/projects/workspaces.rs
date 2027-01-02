@@ -719,7 +719,7 @@ impl Page {
                 .children(list)
                 .child(self.add_workspace(id, cx))
                 .child(self.project_name(project, cx))
-                .child(self.slack(id, cx))
+                .child(self.slack(app, id, cx))
                 .child(self.servers(project, cx))
                 .child(self.put_away(app, project, cx)),
             None => parts.child(self.project_name(project, cx)).children(list),

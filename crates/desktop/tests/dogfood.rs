@@ -602,7 +602,7 @@ impl Window {
         self.wait("id:disconnect").await?;
         self.capture("cloud").await?;
         self.click("label:Integrations").await?;
-        self.wait("id:slack-mac").await?;
+        self.wait(r#""label:This Mac, Not connected""#).await?;
         self.wait("id:setup-slack").await?;
         self.capture("integrations").await?;
         self.send("resize 675 455").await?;
@@ -624,7 +624,7 @@ impl Window {
         ensure!(server.client().slack(None).await?.config.is_none());
 
         // Only the in-memory server gets a probe.
-        self.click("id:slack-cloud").await?;
+        self.click(r#""label:Cloud, Not connected""#).await?;
         self.click("id:setup-slack").await?;
         self.click("id:slack-draft-runs").await?;
         self.capture("slack-draft-runs").await?;
@@ -1488,13 +1488,14 @@ impl Window {
         self.send(r#"type "https://github.com/acme/web""#).await?;
         self.click("id:attach-workspace").await?;
         self.wait(r#""label:New run in web""#).await?;
+        self.send("wait 300").await?;
+        self.capture("project-unconnected").await?;
         self.click("id:project-slack").await?;
         self.send("wait 400").await?;
         self.send("target Settings").await?;
-        self.wait(r#""label:Slack for: Web shop""#).await?;
-        self.capture("none-yet").await?;
-
-        self.click("id:setup-slack").await?;
+        // Clicking "Connect Slack…" on the project opens the setup wizard directly for Web shop.
+        self.wait("id:create-slack-app").await?;
+        self.capture("setup-for-project").await?;
         self.click("id:next-slack").await?;
         self.click(r#""label:App token""#).await?;
         self.send("type xapp-fake").await?;
@@ -1520,19 +1521,56 @@ impl Window {
         ensure!(own.conversation && own.repos == ["acme/web"]);
         ensure!(client.slack(None).await?.config.is_none());
 
+        // Overview lists the project connection and lets you manage it or add a default Slack.
+        self.click("id:slack-back").await?;
+        self.wait(&format!("id:slack-connection-{id}")).await?;
+        self.send("wait 200").await?;
+        self.capture("overview").await?;
+        self.click(&format!("id:slack-connection-{id}")).await?;
+        self.wait("id:move-slack").await?;
+
         self.click("id:move-slack").await?;
         self.click(r#""label:All other runs""#).await?;
         self.wait("id:confirm-move-slack").await?;
         self.send("wait 200").await?;
         self.capture("move").await?;
         self.click("id:confirm-move-slack").await?;
-        self.wait(r#""label:Slack for: All runs""#).await?;
+        self.wait("id:test-slack").await?;
+        self.send("wait 200").await?;
         self.capture("moved").await?;
         let all = client.slack(None).await?.config;
         let all = all.context("The Slack settings are gone")?;
         ensure!(!all.conversation && all.repos == ["acme/web"]);
         ensure!(client.slack(Some(&id)).await?.config.is_none());
+
+        // Overview now shows the default connection plus Web shop under "Not connected yet".
+        self.click("id:slack-back").await?;
+        self.wait("id:slack-connection-default").await?;
+        self.send("wait 200").await?;
+        self.capture("overview-after-move").await?;
+
         self.send("key secondary-w").await?;
+        // Back on the project page, wait for live status refresh and verify Use existing… appears.
+        self.send("target gratefulagents").await?;
+        self.wait("id:project-move-slack").await?;
+        self.send("wait 200").await?;
+        self.capture("project-after-move").await?;
+
+        // Move the default Slack app straight back to Web shop via "Use existing…".
+        self.click("id:project-move-slack").await?;
+        self.click(r#""label:Default Slack (Example)""#).await?;
+        self.send("wait 400").await?;
+        self.send("target Settings").await?;
+        self.wait("id:confirm-move-slack").await?;
+        self.click("id:confirm-move-slack").await?;
+        self.wait("id:test-slack").await?;
+        self.send("key secondary-w").await?;
+        self.send("target gratefulagents").await?;
+        self.wait("id:project-open-slack").await?;
+        self.send("wait 200").await?;
+        self.capture("project-connected").await?;
+        let own = client.slack(Some(&id)).await?.config;
+        ensure!(own.is_some());
         Ok(())
     }
 
