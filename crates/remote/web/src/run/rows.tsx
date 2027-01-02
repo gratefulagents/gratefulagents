@@ -32,6 +32,7 @@ import { SeePrints } from "./commands.tsx";
 import { Fold, More, Note } from "./fold.tsx";
 import { Steps } from "./plan.tsx";
 import { useScene, useTalk } from "./scene.tsx";
+import { SlackPreview } from "./slack.tsx";
 import { Asked, Member, useIsSubagent } from "./subagents.tsx";
 import { Undone } from "./undo.tsx";
 import { showImage, showPage } from "./viewer.tsx";
@@ -240,6 +241,7 @@ function CallRow(call: Call) {
       ) : (
         <div className={line}>{words}</div>
       )}
+      {call.slack && <SlackPreview message={call.slack} />}
       {refused && <p className="pb-2 pl-6.5 text-small text-quiet wrap-anywhere">{refused}</p>}
       <Pictures images={images} className="pb-3 pl-6.5" />
     </div>

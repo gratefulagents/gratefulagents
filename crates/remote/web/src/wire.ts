@@ -37,6 +37,8 @@ export type News = { run: string; text: string };
 
 export type Image = { id: string; width: number; height: number };
 
+export type SlackMessage = { title: string; html: string };
+
 export type Kind =
   | "run"
   | "return"
@@ -70,6 +72,7 @@ export type Call = {
   refused: string | null;
   opens: boolean;
   shows: boolean;
+  slack?: SlackMessage;
   images: Image[];
 };
 
@@ -83,6 +86,7 @@ export type Question = {
   here: boolean;
   about: string | null;
   scope: string;
+  slack?: SlackMessage;
   patch: string | null;
   yes: string;
   only: string | null;

@@ -825,7 +825,7 @@ async fn only_the_owner_can_request_and_approve_a_personal_slack_send() -> Resul
         let home = tmp.path().canonicalize()?.join("home");
         sign_in(&home)?;
         let tool = "mcp__slack--mac-2__slack_send_message";
-        let args = json!({"channel":"U2","text":"Ready?"});
+        let args = json!({"channel":"U2","text":"*Ready?* :tada:"});
         let call = json!({"type":"function_call","id":"fc_1","call_id":"send","name":tool,
             "arguments":args.to_string(),"status":"completed"});
         let model = Script::new(
@@ -861,6 +861,14 @@ async fn only_the_owner_can_request_and_approve_a_personal_slack_send() -> Resul
         assert_eq!(card["channel"], "D1");
         assert_eq!(card["thread_ts"], "10.0");
         assert!(card.to_string().contains("Ready?") && card.to_string().contains("as you"));
+        let preview = &card["blocks"][2]["elements"][1];
+        assert_eq!(preview["type"], "rich_text_quote");
+        assert_eq!(preview["elements"][0]["style"]["bold"], true);
+        assert!(preview.to_string().contains('🎉'));
+        assert_eq!(
+            card["blocks"][3]["elements"][1]["elements"][0]["text"],
+            format!("{args:#}")
+        );
         let allow = &card["blocks"].as_array().unwrap().last().unwrap()["elements"][0];
         assert_eq!(allow["action_id"], "allow");
         let click = |user: &str, ts: &str| {

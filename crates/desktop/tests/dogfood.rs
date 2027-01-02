@@ -1921,6 +1921,34 @@ impl Window {
         Ok(())
     }
 
+    async fn slack_message(&mut self, service: &Service) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        let mut runs = service.watch_runs();
+        let title = "Preview the launch announcement in Slack";
+        self.write(title).await?;
+        let run = listed(&mut runs, title).await?;
+        let mut updates = service.watch_run(&run.id, 0);
+        self.wait("id:refuse-post").await?;
+        self.wait("id:slack-preview-post").await?;
+        self.click(r#""label:Show arguments""#).await?;
+        self.wait(r#""label:Show preview""#).await?;
+        self.capture("arguments").await?;
+        self.click(r#""label:Show preview""#).await?;
+        self.wait(r#""label:Show arguments""#).await?;
+        self.capture("approval").await?;
+        self.send("resize 830 590").await?;
+        self.send("wait 200").await?;
+        self.capture("compact").await?;
+        self.click("id:refuse-post").await?;
+        until(&mut updates, "the refusal", saved(over)).await?;
+        self.send("appearance light").await?;
+        self.send("wait 200").await?;
+        self.count(r#""label:Show arguments""#, 0).await?;
+        self.wait("id:slack-preview-post").await?;
+        self.capture("chat").await?;
+        Ok(())
+    }
+
     /// Pages the agent makes, which open beside the conversation and reach
     /// nothing.
     async fn page(&mut self, service: &Service, folder: &Path) -> Result<()> {
@@ -2161,6 +2189,12 @@ async fn page() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; no Slack connection"]
+async fn slack_message() -> Result<()> {
+    drive(Exercise::SlackMessage).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; a shell function stands in for gh"]
 async fn pulls() -> Result<()> {
     drive(Exercise::Pulls).await
@@ -2186,6 +2220,7 @@ enum Exercise {
     Workspaces,
     Bare,
     ProjectSlack,
+    SlackMessage,
     Automations,
     CloudAutomations,
     Queue,
@@ -2216,6 +2251,20 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Bare => vec![testing::says("Here is a first draft of the announcement.")],
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
+        Exercise::SlackMessage => vec![
+            call(
+                "post",
+                "mcp__slack--mac-7__slack_send_message",
+                json!({
+                    "channel_id":"C12345",
+                    "message":"**Calculator 2.0 is ready** :tada:\nThanks for testing, <@U123>!\n\n- Fixed _rounding_ for negative numbers\n- Added `⌘K` for [shortcuts](https://example.org/keys) :rocket:"
+                }),
+            ),
+            testing::says(
+                r#"{"decision":"ask","reason":"Check that this is the right channel for the announcement."}"#,
+            ),
+            testing::says("I didn’t send the announcement."),
+        ],
         Exercise::Pulls => vec![
             call(
                 "describe",
@@ -2404,6 +2453,9 @@ async fn drive(exercise: Exercise) -> Result<()> {
             None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None if matches!(exercise, Exercise::Page) => window.page(&service, &folder).await,
+            None if matches!(exercise, Exercise::SlackMessage) => {
+                window.slack_message(&service).await
+            }
             None if matches!(exercise, Exercise::Pulls) => window.pulls(&service, &folder).await,
             None => window.exercise(&service, &folder).await,
         }

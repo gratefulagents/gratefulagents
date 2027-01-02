@@ -213,6 +213,7 @@ impl Card {
             && !scope.to_ascii_lowercase().contains("truncated");
         if allow {
             blocks.push(section(&format!("Tool: {tool}\nReason given: {reason}")));
+            blocks.extend(slack_kit::preview::approval(&tool, &scope));
             // Literal text, not a Markdown fence that the command could close.
             blocks.push(json!({"type":"rich_text", "elements":[
                 {"type":"rich_text_section", "elements":[{"type":"text", "text":"Exact scope:"}]},

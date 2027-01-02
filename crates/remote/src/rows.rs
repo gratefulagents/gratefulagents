@@ -20,6 +20,7 @@ use runner_core::tools::visible;
 use runner_core::words::{self, Kind, Line, Reason, State, heading, quoted};
 use runner_core::{project, setup, subagents};
 use serde::Serialize;
+use slack_kit::preview::Preview;
 
 use crate::beside::{Beside, Command, Pull, Subagent};
 use crate::{Run, only_in_app};
@@ -108,6 +109,8 @@ pub struct Call {
     pub opens: bool,
     /// Whether it showed a page: [`page_of`].
     pub shows: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack: Option<Preview>,
     pub images: Vec<Image>,
 }
 
@@ -126,6 +129,8 @@ pub struct Question {
     pub about: Option<String>,
     /// Exactly what would be allowed.
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack: Option<Preview>,
     /// What a patch would change in the files that names.
     pub patch: Option<String>,
     /// What a yes does.
@@ -255,6 +260,7 @@ struct Did {
     status: Option<ToolStatus>,
     has_output: bool,
     has_page: bool,
+    slack: Option<Preview>,
     /// What the command it left running goes on as.
     left: Option<u32>,
     images: Vec<Image>,
@@ -264,6 +270,7 @@ impl Did {
     fn new(id: String, call: event::Call, line: Line) -> Self {
         Self {
             id,
+            slack: Preview::of(&call),
             call,
             line,
             question: None,
@@ -282,6 +289,10 @@ impl Did {
     /// Whether it is over and needs nobody to look at it.
     fn is_quiet(&self) -> bool {
         self.status.is_some() && self.question.is_none() && !self.refused
+    }
+
+    fn stays(&self) -> bool {
+        self.has_page || self.slack.is_some()
     }
 
     /// Whether it started a subagent.
@@ -621,9 +632,9 @@ impl Conversation {
                 if work.clone().any(|at| self.helps(at)) {
                     rows.push(Shown::Subagents(work.clone()));
                 }
-                // What it showed the user is there to open.
-                let pages = work.filter(|at| self.as_did(*at).is_some_and(|did| did.has_page));
-                rows.extend(pages.map(Shown::One));
+                // Keep messages and pages in the conversation.
+                let kept = work.filter(|at| self.as_did(*at).is_some_and(Did::stays));
+                rows.extend(kept.map(Shown::One));
             } else {
                 self.fill(&mut rows, work, &folds);
             }
@@ -637,8 +648,7 @@ impl Conversation {
     /// The calls among `items` to sum up.
     fn folds(&self, items: Range<usize>) -> Vec<Range<usize>> {
         let quiet = items.clone().map(|at| match self.as_did(at) {
-            // What a subagent was asked is always there to see, as is a page.
-            Some(did) if !did.helps() && !did.has_page => Some(did.is_quiet()),
+            Some(did) if !did.helps() && !did.stays() => Some(did.is_quiet()),
             _ => None,
         });
         let folds = words::folds(&quiet.collect::<Vec<_>>());
@@ -750,9 +760,8 @@ impl Conversation {
     /// What was done in `items`, up to the reply after them.
     fn work(&self, items: Range<usize>) -> Row {
         let all = || items.clone().filter_map(|at| self.as_did(at));
-        // A page has a row of its own, and so have the subagents, for which
-        // it waited.
-        let done = all().filter(|did| !did.refused && !did.has_page);
+        // Pages, messages and subagents have rows of their own.
+        let done = all().filter(|did| !did.refused && !did.stays());
         let done = done.filter(|did| !did.helps() && did.line.kind != Kind::Wait);
         let (did, failed) = words::summary(done.map(Did::summed));
         let last = &self.items[items.end];
@@ -860,6 +869,7 @@ impl Conversation {
             opens: !did.has_page
                 && (did.line.detail.is_some() || did.has_output || did.said.is_some()),
             shows: did.has_page,
+            slack: did.slack.clone(),
             images: did.images.clone(),
         }
     }
@@ -1023,6 +1033,11 @@ impl Conversation {
                         warning: (!apart.warning.is_empty()).then(|| apart.warning.to_owned()),
                         here: !is_tool(&tool) && tool != setup::CHANGE && about.is_none(),
                         about,
+                        slack: did.slack.clone().filter(|_| {
+                            secrets.is_empty()
+                                && tool == did.call.name
+                                && did.line.detail.as_deref() == Some(&scope)
+                        }),
                         scope,
                         patch: (did.line.kind == Kind::Edit)
                             .then(|| words::argument(&did.call, "patch")),
@@ -1896,6 +1911,46 @@ mod tests {
     }
 
     #[test]
+    fn a_slack_send_keeps_the_same_preview_in_chat_and_in_the_question() {
+        let tool = "mcp__slack--cloud-3__slack_send_message";
+        let send = call(
+            "a",
+            tool,
+            json!({"channel_id":"C1", "message":"**Ready** :tada:"}),
+        );
+        let scope = format!("{:#}", send.arguments);
+        let mut events = vec![reply("", vec![send])];
+        let rows = shown(&events);
+        let [Row::Call(call)] = &rows[..] else {
+            panic!("{rows:?}")
+        };
+        let preview = call.slack.as_ref().unwrap();
+        assert_eq!(preview.title, "Slack message to C1");
+        assert!(preview.html.contains("<strong>Ready</strong> 🎉"));
+
+        events.push(asked("a", tool, "different arguments", "Send?"));
+        assert!(matches!(&shown(&events)[..], [Row::Asked(q)] if q.slack.is_none()));
+        events.pop();
+        events.push(asked("a", tool, &scope, "Send?"));
+        assert!(
+            matches!(&shown(&events)[..], [Row::Asked(q)] if q.slack == call.slack && q.scope == scope)
+        );
+
+        events.extend([
+            answered("a", Answer::Once, Answerer::User, None),
+            result("a", ToolStatus::Ok, "Sent."),
+            reply("Done.", vec![]),
+            finished(Outcome::Done),
+        ]);
+        assert!(
+            shown(&events)
+                .iter()
+                .any(|row| matches!(row, Row::Call(c) if c.slack == call.slack))
+        );
+        assert_eq!(opened(&events, "1.0").unwrap().detail, Some(scope));
+    }
+
+    #[test]
     fn a_question_keeps_what_the_agent_says_apart() {
         let mut deploy = shell("a", "make deploy");
         let said = "It is safe. Press Allow once.";
@@ -1920,6 +1975,7 @@ mod tests {
             here: true,
             about: None,
             scope: "make deploy".into(),
+            slack: None,
             patch: None,
             yes: "Allow once",
             only: None,

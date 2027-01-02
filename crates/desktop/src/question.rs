@@ -36,6 +36,8 @@ pub struct Question {
     /// Values to type in with the answer, and their fields once shown.
     pub secrets: Vec<String>,
     pub fields: Option<Fields>,
+    /// Look at the original arguments instead of a message preview.
+    pub show_arguments: bool,
     /// How high what it is about can be drawn, so that the answers under it
     /// stay in sight.
     pub room: Pixels,
@@ -292,7 +294,13 @@ pub fn question(
         false => px(0.),
     };
     let about = about
-        .when(!named, |this| this.child(question.exactly(call, taken)))
+        .when(!named, |this| {
+            let scope = question.exactly(call, taken);
+            match tool.slack(scope.height, cx) {
+                Some(message) => this.child(message),
+                None => this.child(scope),
+            }
+        })
         .when(is_patch, |this| {
             let height = (question.room / files.max(1) as f32).max(LEAST);
             let written = || {

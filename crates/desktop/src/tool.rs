@@ -5,15 +5,19 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::diff::{Diff, DiffHunkSeparator, DiffState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::event::{Answer, Answerer, Browse, Call, Ended, Image, ToolStatus};
+use runner_core::model::is_web;
 use runner_core::plan;
 use runner_core::tools::visible;
 use runner_core::words::{self, Kind, Line, State};
+use slack_kit::preview::Preview;
 
 use crate::patch::{self, FilePatch, What};
 use crate::preview::Page;
@@ -27,8 +31,8 @@ const LINES: usize = 12;
 /// far in its words start after it.
 const MARK: Pixels = px(16.);
 pub const LANE: Pixels = px(24.);
-/// How high the lines of a patch to one file are shown at most.
-const DIFF: Pixels = px(380.);
+/// How high a patch to one file or a message can be before it scrolls.
+const DETAIL: Pixels = px(380.);
 
 pub struct Tool {
     pub call: Call,
@@ -40,6 +44,8 @@ pub struct Tool {
     pub images: Vec<Image>,
     /// All of the page it showed.
     pub html: Option<SharedString>,
+    /// The destination and formatted body, separate from the exact arguments.
+    slack: Option<(SharedString, SharedString)>,
     line: Line,
     /// What the agent says its command is for.
     about: Option<SharedString>,
@@ -155,6 +161,7 @@ impl Tool {
         let line = Line::of(&call);
         let about = words::quoted(&words::argument(&call, "description"));
         Self {
+            slack: Preview::of(&call).map(|p| (p.title.into(), p.html.into())),
             about: (line.kind == Kind::Run && !about.is_empty()).then(|| about.into()),
             line,
             call,
@@ -182,6 +189,7 @@ impl Tool {
             result: Some((ToolStatus::Ok, "".into())),
             images: Vec::new(),
             html: None,
+            slack: None,
             line: Line::browsed(step),
             about: None,
             files: None,
@@ -223,6 +231,7 @@ impl Tool {
             result: Some((status, output.into())),
             images: Vec::new(),
             html: None,
+            slack: None,
             line,
             about: None,
             files: None,
@@ -268,9 +277,9 @@ impl Tool {
         })
     }
 
-    /// Whether it is always in view: a page to open, or word of another run.
+    /// What was shown or sent stays in view even when other calls fold up.
     pub fn stays(&self) -> bool {
-        self.html.is_some() || self.call.id.starts_with("report-")
+        self.html.is_some() || self.slack.is_some() || self.call.id.starts_with("report-")
     }
 
     /// Whether it is over and needs nobody to look at it.
@@ -418,6 +427,10 @@ impl Tool {
         let shown = steps.is_some() || self.files.is_some() && status == Some(ToolStatus::Ok);
         v_flex()
             .child(line)
+            .children(
+                self.slack(DETAIL, cx)
+                    .map(|message| div().pl(LANE).py_1().child(message)),
+            )
             .children(self.answer.as_ref().map(|answer| said(answer, open, cx)))
             .when(open, |this| {
                 this.child(
@@ -426,7 +439,7 @@ impl Tool {
                         .pt_1()
                         .pb(px(10.))
                         .gap_2()
-                        .children(self.changes(DIFF, cx))
+                        .children(self.changes(DETAIL, cx))
                         .children(steps)
                         .children((!shown).then(|| self.render_text(whole, cx)).flatten())
                         .children(self.line.page().map(|page| {
@@ -442,6 +455,75 @@ impl Tool {
                 )
             })
             .into_any_element()
+    }
+
+    /// The same preview before and after permission is given. Only web links
+    /// can open, as in the agent's replies.
+    pub fn slack(&self, height: Pixels, cx: &Context<Transcript>) -> Option<AnyElement> {
+        let (title, html) = self.slack.as_ref()?;
+        if let Some(ask) = &self.question
+            && (!ask.secrets.is_empty() || self.line.detail.as_deref() != Some(&ask.scope))
+        {
+            return None;
+        }
+        let theme = cx.theme();
+        let id = self.call.id.clone();
+        let toggle = self.question.as_ref().map(|ask| {
+            let id = id.clone();
+            let label = if ask.show_arguments {
+                "Show preview"
+            } else {
+                "Show arguments"
+            };
+            Button::new("arguments")
+                .ghost()
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_arguments(&id, cx)))
+        });
+        let header = h_flex()
+            .gap_2()
+            .px_3()
+            .pt_2()
+            .child(theme::note(cx).flex_1().min_w_0().child(title.clone()))
+            .children(toggle);
+        let content = match self.question.as_ref().filter(|ask| ask.show_arguments) {
+            Some(ask) => theme::Whole {
+                height,
+                ..crate::question::exactly(&self.call, ask.scope.clone())
+            }
+            .into_any_element(),
+            None => div()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .pt_1()
+                .pb_2()
+                .line_height(rems(1.4))
+                .child(
+                    TextView::html("body", html.clone())
+                        .selectable(true)
+                        .link(|link, _| is_web(&link.url).then(|| link.clone()))
+                        .style(TextViewStyle::default().paragraph_gap(rems(0.5))),
+                )
+                .max_h(height)
+                .overflow_y_scrollbar()
+                .id("message")
+                .into_any_element(),
+        };
+        Some(
+            v_flex()
+                .id(SharedString::from(format!("slack-preview-{id}")))
+                .role(Role::Group)
+                .aria_label(title.clone())
+                .w_full()
+                .rounded(theme.radius)
+                .bg(theme.group_box)
+                .child(header)
+                .child(content)
+                .test_support()
+                .into_any_element(),
+        )
     }
 
     /// The one file it is about, if it is about one.
