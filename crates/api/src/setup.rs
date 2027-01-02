@@ -18,7 +18,7 @@ use axum::extract::Request;
 use axum::http::{HeaderName, header};
 use axum::response::{IntoResponse, Response};
 use runner_core::event::{Answer, Answerer, Event, Place};
-use runner_core::mcp::{self, Server};
+use runner_core::mcp::{self, Allowed, Server};
 use runner_core::public::Unreached;
 use runner_core::setup::{self, Change};
 use runner_core::skills;
@@ -118,6 +118,9 @@ pub struct RunnerServer {
     pub program: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// Whether that is so as the project of the run does without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,13 +131,21 @@ pub struct RunnerServer {
 }
 
 impl RunnerSetup {
-    /// The project conversation has no workspace or connected tools.
-    pub fn instructions_only(self) -> Self {
-        Self {
-            instructions: self.instructions,
-            auto_resume: self.auto_resume,
-            ..Self::default()
+    /// What `run` gets of it, whose project uses the `allowed` servers. The
+    /// project conversation has no workspace or connected tools.
+    pub fn for_run(mut self, run: &Run, allowed: &Allowed) -> Self {
+        if run.coordinator {
+            return Self {
+                instructions: self.instructions,
+                auto_resume: self.auto_resume,
+                ..Self::default()
+            };
         }
+        for (name, server) in &mut self.servers {
+            server.left_out = !allowed.has(name);
+            server.disabled |= server.left_out;
+        }
+        self
     }
 
     /// What a runner gets of `setup`, whose `values` and sign-ins (by
@@ -153,6 +164,7 @@ impl RunnerSetup {
                 address: address.map(|(shown, _)| shown),
                 program: program.filter(|_| server.url.is_none()),
                 disabled: server.disabled,
+                left_out: false,
                 startup_timeout_seconds: server.startup_timeout_seconds,
                 timeout_seconds: server.timeout_seconds,
             };
@@ -352,13 +364,20 @@ pub fn cloud_refuses() -> &'static str {
 
 /// A cloud automation stays on the server. Resolve the same settings the
 /// user saw before consuming their approval, even if the run has changed.
+/// `project` is the saved one it is in.
 pub fn approved(
     run: &Run,
+    project: Option<&str>,
     events: &[Event],
     change: &Change,
 ) -> Result<(Vec<String>, Option<automation::Change>)> {
     let spec = match change {
-        Change::CreateAutomation(schedule) => Some(automation::Spec::in_cloud(schedule, run)?),
+        Change::CreateAutomation(schedule) => {
+            Some(automation::Spec::in_cloud(schedule, run, project)?)
+        }
+        _ if run.coordinator => {
+            return Err(Error::new(Code::Forbidden, setup::ONLY_SCHEDULES));
+        }
         _ => None,
     };
     let scope = spec.as_ref().map(|spec| spec.scope(Place::Cloud));

@@ -15,10 +15,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use runner_core::project::{Listing, MAX_WORKSPACES, Organize, Project, Workspace};
+use service::McpServer;
 
-use super::{
-    Address, Main, Page, WORKSPACES, called, context, location, same, source, target, told,
-};
+use super::{Address, Main, Page, called, context, location, same, source, target, told};
 use crate::runs::{Listed, Place};
 use crate::{settings, theme};
 
@@ -32,7 +31,9 @@ pub(super) fn workspace(target: &Target) -> Workspace {
             location: folder.clone(),
             branch: String::new(),
         },
-        Target::Empty => unreachable!("no workspace without a folder or repository"),
+        Target::Empty | Target::InProject { .. } | Target::Project { .. } => {
+            unreachable!("no workspace without a folder or repository")
+        }
     }
 }
 
@@ -60,31 +61,46 @@ impl Catalog {
         }
     }
 
-    pub fn for_run(&self, run: &Listed) -> Option<&Listing> {
-        match run.id.place {
-            Place::Here => self.here.get(*self.folders.get(run.folder.as_ref()?)?),
-            Place::Cloud => {
-                let (repo, _) = run.repository.as_ref()?;
-                self.cloud
-                    .get(*self.repositories.get(&api::repository(repo))?)
-            }
-        }
+    pub fn find(&self, place: Place, id: &str) -> Option<&Listing> {
+        self.at(place).iter().find(|project| project.id == id)
     }
 
-    /// The coordinator's first folder is just where it was started. It
-    /// speaks for the whole project, not that folder alone.
+    /// The project `run` is in: the one it was started for, or else that of
+    /// its folder or repository.
+    pub fn for_run(&self, run: &Listed) -> Option<&Listing> {
+        let place = run.id.place;
+        if let Some(id) = &run.project {
+            return self.find(place, id);
+        }
+        let at = match place {
+            Place::Here => self.folders.get(run.folder.as_ref()?),
+            Place::Cloud => {
+                let (repo, _) = run.repository.as_ref()?;
+                self.repositories.get(&api::repository(repo))
+            }
+        };
+        self.at(place).get(*at?)
+    }
+
+    /// The conversation of the project `run` is in, if `list` has it.
+    pub fn conversation_of<'a>(&self, run: &Listed, list: &'a [Listed]) -> Option<&'a Listed> {
+        let project = &self.for_run(run)?.id;
+        list.iter().find(|lead| {
+            lead.coordinator
+                && lead.id.place == run.id.place
+                && self.for_run(lead).is_some_and(|own| own.id == *project)
+        })
+    }
+
+    /// What a conversation speaks for, which is no folder in particular.
     pub fn conversation(&self, run: &Listed) -> Option<String> {
-        if !run.coordinator {
-            return None;
-        }
-        let project = self.for_run(run)?;
-        let n = project.workspaces.len();
-        match (n, run.id.place) {
-            (0 | 1, _) if project.name.is_empty() => None,
-            (0 | 1, _) => Some(project.name.clone()),
-            (_, Place::Here) => Some(format!("{} · {n} folders", project.name)),
-            (_, Place::Cloud) => Some(format!("{} · {n} repositories", project.name)),
-        }
+        let project = self.for_run(run).filter(|_| run.coordinator)?;
+        let (name, n) = (project.title(), project.workspaces.len());
+        Some(match (n, run.id.place) {
+            (0 | 1, _) => name,
+            (_, Place::Here) => format!("{name} · {n} folders"),
+            (_, Place::Cloud) => format!("{name} · {n} repositories"),
+        })
     }
 
     // Index on changes, not once per run every time the sidebar is drawn.
@@ -106,26 +122,49 @@ impl Catalog {
             }
         }
     }
+
+    fn forget(&mut self, place: Place, id: &str) {
+        let mut list = self.at(place).to_vec();
+        list.retain(|project| project.id != id);
+        self.replace(place, list);
+    }
 }
 
 impl Main {
     fn remember_project(&mut self, place: Place, listing: Listing, cx: &mut Context<Self>) {
-        let (list, pending) = match place {
-            Place::Here => (&mut self.projects.here, self.projects.local_read.is_some()),
-            Place::Cloud => (&mut self.projects.cloud, self.projects.cloud_read.is_some()),
-        };
-        if let Some(old) = list.iter_mut().find(|p| p.id == listing.id) {
-            if old == &listing {
-                return;
-            }
-            *old = listing;
-        } else {
-            list.insert(0, listing);
+        let mut list = self.projects.at(place).to_vec();
+        match list.iter_mut().find(|known| known.id == listing.id) {
+            Some(known) if *known == listing => return,
+            Some(known) => *known = listing,
+            None => list.insert(0, listing),
         }
-        let list = std::mem::take(list);
         self.projects.replace(place, list);
-        // Restart an earlier read so it neither undoes this edit nor loses
-        // the other projects if it was the first list after launch.
+        self.read_again(place, cx);
+    }
+
+    /// The project is deleted, and with it what was half written for it.
+    fn forget_project(&mut self, place: Place, id: &str, cx: &mut Context<Self>) {
+        let key = self.project_key(place, id);
+        self.projects.forget(place, id);
+        self.read_again(place, cx);
+        context::forget(&key, cx);
+        self.schedule_drafts.remove(&key);
+        if let Err(error) = self.project_models.forget(&key) {
+            self.error = Some(format!("{error:#}").into());
+        }
+        if self.open_project(cx) == Some(key) {
+            self.page = None;
+        }
+        cx.notify();
+    }
+
+    /// Restart an earlier read so it neither undoes an edit nor loses the
+    /// other projects if it was the first list after launch.
+    fn read_again(&mut self, place: Place, cx: &mut Context<Self>) {
+        let pending = match place {
+            Place::Here => self.projects.local_read.is_some(),
+            Place::Cloud => self.projects.cloud_read.is_some(),
+        };
         if pending {
             self.read_projects(cx);
         }
@@ -329,6 +368,8 @@ pub(super) struct Edit {
     location: Entity<InputState>,
     branch: Entity<InputState>,
     pub(super) removing: Option<Workspace>,
+    /// The user's MCP servers, or why they couldn't be read.
+    pub(super) servers: Result<Vec<McpServer>, SharedString>,
 }
 
 impl Edit {
@@ -360,6 +401,7 @@ impl Edit {
             ),
             branch: field("main", "Branch"),
             removing: None,
+            servers: Ok(Vec::new()),
         }
     }
 }
@@ -392,11 +434,9 @@ impl Page {
             .iter()
             .map(|w| target(w, place))
             .collect();
-        if self.targets != targets {
-            self.targets = targets;
-            if let Some(schedules) = &self.schedules {
-                schedules.update(cx, |page, cx| page.for_project(self.targets.clone(), cx));
-            }
+        self.targets = targets;
+        if let Some(schedules) = &self.schedules {
+            schedules.update(cx, |page, cx| page.for_project(self.scope(), cx));
         }
         self.main
             .update(cx, |main, cx| {
@@ -417,7 +457,12 @@ impl Page {
             .ok();
     }
 
-    fn organize(&mut self, change: Organize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn organize(
+        &mut self,
+        change: Organize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -425,34 +470,53 @@ impl Page {
         self.error = None;
         self.workspaces.removing = None;
         cx.notify();
-        let store = self.store.clone();
+        let (store, main) = (self.store.clone(), self.main.clone());
         let adding = matches!(change, Organize::Attach { .. });
-        let writing = tokio::spawn(async move { store.organize(&change).await });
+        let deleted = match &change {
+            Organize::Delete { id } => Some((store.place, id.clone())),
+            _ => None,
+        };
+        let writing = tokio::spawn(async move {
+            let refused = match store.organize(&change).await {
+                Ok(project) => return (Some(project), None),
+                Err(error) => error,
+            };
+            // It can be about what was changed elsewhere since.
+            (store.read().await.ok(), Some(refused))
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = writing.await.map_err(anyhow::Error::from).flatten();
+            let written = writing.await;
+            let (now, refused) = written.unwrap_or_else(|error| (None, Some(error.into())));
+            if let (Some((place, id)), None) = (&deleted, &refused) {
+                // It closes this page, which can't be in use meanwhile.
+                main.update(cx, |main, cx| main.forget_project(*place, id, cx))
+                    .ok();
+                return;
+            }
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                match result {
-                    Ok(project) => {
-                        this.apply_listing(&project, window, cx);
-                        // Don't replace the editor's base version: the notes could
-                        // have been edited on another device in the meantime.
-                        if let Some(old) = &mut this.project {
-                            old.id = project.id;
-                            old.name = project.name;
-                            old.workspaces = project.workspaces;
-                            old.coordinator = project.coordinator;
-                        }
-                        if adding {
-                            this.workspaces
-                                .location
-                                .update(cx, |field, cx| field.set_value("", window, cx));
-                            this.workspaces
-                                .branch
-                                .update(cx, |field, cx| field.set_value("main", window, cx));
-                        }
+                if let Some(project) = now {
+                    this.apply_listing(&project, window, cx);
+                    // Don't replace the editor's base version: the notes could
+                    // have been edited on another device in the meantime.
+                    if let Some(old) = &mut this.project {
+                        old.id = project.id;
+                        old.name = project.name;
+                        old.workspaces = project.workspaces;
+                        old.coordinator = project.coordinator;
+                        old.archived = project.archived;
+                        old.servers = project.servers;
                     }
-                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                }
+                if let Some(error) = refused {
+                    this.error = Some(format!("{error:#}").into());
+                } else if adding {
+                    this.workspaces
+                        .location
+                        .update(cx, |field, cx| field.set_value("", window, cx));
+                    this.workspaces
+                        .branch
+                        .update(cx, |field, cx| field.set_value("main", window, cx));
                 }
                 cx.notify();
             })
@@ -483,21 +547,32 @@ impl Page {
         .detach();
     }
 
+    /// Write a new run in one of the project's workspaces or, with
+    /// [`Target::Empty`], one that has none of them but is in the project.
     pub(super) fn new_in(&self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.store.place;
+        let id = self.project.as_ref().and_then(|p| p.id.clone());
+        let id = id.filter(|_| *target == Target::Empty);
+        let Workspace { location, branch } = match target {
+            Target::Empty => Workspace::default(),
+            target => workspace(target),
+        };
         self.main
-            .update(cx, |app, cx| match target {
-                Target::Worktree { folder, .. } | Target::Folder { folder } => {
-                    app.start_in(Some(PathBuf::from(folder)), window, cx);
+            .update(cx, |app, cx| {
+                match place {
+                    Place::Here => {
+                        let folder = (!location.is_empty()).then(|| PathBuf::from(location));
+                        app.start_in(folder, window, cx);
+                    }
+                    Place::Cloud => {
+                        app.repository
+                            .update(cx, |picker, cx| picker.use_project(location, branch, cx));
+                        app.place = Place::Cloud;
+                        app.new_run(window, cx);
+                        app.read_limits(cx);
+                    }
                 }
-                Target::Repository { repo, branch } => {
-                    app.repository.update(cx, |picker, cx| {
-                        picker.use_project(repo.clone(), branch.clone(), cx)
-                    });
-                    app.place = Place::Cloud;
-                    app.new_run(window, cx);
-                    app.read_limits(cx);
-                }
-                Target::Empty => {}
+                app.for_project = id.map(|id| (place, id));
             })
             .ok();
     }
@@ -508,25 +583,6 @@ impl Page {
             true => "repository",
             false => "folder",
         }
-    }
-
-    pub(super) fn no_workspaces(&self, cx: &Context<Self>) -> Div {
-        let what = self.kind();
-        let add = Button::new("first-workspace")
-            .primary()
-            .small()
-            .label(format!("Add a {what}"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.select(WORKSPACES, window, cx);
-                let location = &this.workspaces.location;
-                location.update(cx, |field, cx| field.focus(window, cx));
-            }));
-        let about = format!(
-            "Runs, automations and the project conversation all work in one. You can write the \
-             brief under Context before you add a {what}."
-        );
-        settings::section(format!("Add the first {what}"), about, None, cx)
-            .child(h_flex().child(add))
     }
 
     pub(super) fn workspaces(&self, app: &Main, cx: &Context<Self>) -> Div {
@@ -546,21 +602,30 @@ impl Page {
             ),
         };
         let rows = self.targets.iter().enumerate().map(|(at, member)| {
+            // The conversation is the project's, wherever it began.
             let there = |run: &&Listed| {
-                run.id.place == self.store.place && location(run).is_some_and(|t| same(member, &t))
+                run.id.place == self.store.place
+                    && !run.coordinator
+                    && location(run).is_some_and(|t| same(member, &t))
             };
             let count = app.list.iter().filter(there).count();
             self.workspace_row(member, count, at, cx)
         });
-        let list = (!self.targets.is_empty())
-            .then(|| settings::section(title, about, None, cx).child(settings::rows(rows, cx)));
+        let list = (!self.targets.is_empty()).then(|| {
+            settings::section(title, about, None, cx)
+                .child(settings::rows(rows, cx))
+                .children(project.id.as_ref().map(|_| self.no_workspace_row(cx)))
+        });
         let parts = v_flex().gap(px(32.));
         // Only a project with a name can have more of them.
         match project.id.as_ref().filter(|_| !project.name.is_empty()) {
             Some(id) => parts
                 .children(list)
                 .child(self.add_workspace(id, cx))
-                .child(self.project_name(project, cx)),
+                .child(self.project_name(project, cx))
+                .child(self.slack(id, cx))
+                .child(self.servers(project, cx))
+                .child(self.put_away(app, project, cx)),
             None => parts.child(self.project_name(project, cx)).children(list),
         }
     }
@@ -599,6 +664,28 @@ impl Page {
                 .gap(px(8.))
                 .child(div().flex_1().min_w_0().child(field))
                 .child(save),
+        )
+    }
+
+    /// Some work is for the project but needs none of its files.
+    fn no_workspace_row(&self, cx: &Context<Self>) -> Div {
+        let words = if self.in_cloud() {
+            "New run without a repository"
+        } else {
+            "New run without a folder"
+        };
+        h_flex().mx(px(-8.)).child(
+            Button::new("run-without-workspace")
+                .small()
+                .ghost()
+                .icon(theme::icon(IconName::Plus, cx))
+                .text_color(cx.theme().muted_foreground)
+                .label(words)
+                .tooltip("It works in an empty folder and still reads the brief and decisions")
+                .disabled(self.busy)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.new_in(&Target::Empty, window, cx)),
+                ),
         )
     }
 

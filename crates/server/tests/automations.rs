@@ -16,6 +16,7 @@ mod postgres {
     use api::testing::Launches;
     use api::{Code, NewRun, Save, Server, Status};
     use runner_core::event::Event;
+    use runner_core::project::{Organize, Workspace};
     use server::PgServer;
     use sqlx::{Connection, PgConnection};
     use uuid::Uuid;
@@ -326,6 +327,82 @@ mod postgres {
         let fixed = saved(&a.server, &schedule.id).await;
         assert!(fixed.last_error.is_none());
         assert_eq!(fixed.next_at, schedule.next_at);
+    }
+
+    #[tokio::test]
+    async fn schedules_rest_while_their_project_is_archived() {
+        let (_db, _openai, a, mut sql) = setup().await;
+        let (repo, branch) = ("https://example.com/team/web", "main");
+        let create = Organize::Create {
+            name: "Shop".into(),
+            workspace: Some(Workspace {
+                location: repo.into(),
+                branch: branch.into(),
+            }),
+        };
+        let project = a.server.organize_project(create).await.unwrap();
+        let id = project.id.unwrap();
+        let archive = async |archived| {
+            let id = id.clone();
+            let change = Organize::Archive { id, archived };
+            a.server.organize_project(change).await.unwrap();
+        };
+        for target in [
+            Target::Project {
+                project: id.clone(),
+            },
+            Target::InProject {
+                project: id.clone(),
+            },
+            Target::Repository {
+                repo: repo.into(),
+                branch: branch.into(),
+            },
+        ] {
+            let change = Change::create(Spec {
+                target,
+                ..spec("Daily")
+            });
+            a.server.change_automation(change).await.unwrap();
+        }
+        let next = Some(spec("Daily").next_after(NOW).unwrap());
+        let passed = || async {
+            let all = a.server.automations().await.unwrap();
+            all.iter().all(|automation| automation.next_at == next)
+        };
+        archive(true).await;
+        overdue(&mut sql).await;
+        eventually("each time was skipped", passed).await;
+        assert!(a.server.runs().await.unwrap().is_empty());
+        for automation in a.server.automations().await.unwrap() {
+            assert_eq!(automation.last_error, None);
+            assert_eq!(automation.recent, []);
+        }
+        archive(false).await;
+        overdue(&mut sql).await;
+        eventually("each starts", passed).await;
+        let runs = a.server.runs().await.unwrap();
+        assert_eq!(runs.len(), 3);
+        let lead = runs.iter().find(|run| run.coordinator).unwrap();
+        assert_eq!(lead.project.as_ref(), Some(&id));
+        let all = a.server.automations().await.unwrap();
+        let recent = Occurrence {
+            run: lead.id.clone(),
+            at: NOW,
+            manual: false,
+        };
+        assert_eq!(all[0].recent, [recent]);
+
+        // Nothing piles up in the conversation while it is at work.
+        overdue(&mut sql).await;
+        eventually("each time was skipped again", passed).await;
+        let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM inputs WHERE run_id = $1")
+            .bind(lead.id.parse::<Uuid>().unwrap())
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+        assert_eq!(waiting, 1);
+        assert_eq!(a.server.runs().await.unwrap().len(), 3);
     }
 
     #[tokio::test]

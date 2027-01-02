@@ -31,6 +31,15 @@ impl DraftModels {
         self.choices.as_ref().ok()?.get(key).map(String::as_str)
     }
 
+    /// The project is gone.
+    pub(super) fn forget(&mut self, key: &str) -> Result<()> {
+        // One that can't be read is left for the user to look at.
+        if self.get(key).is_none() {
+            return Ok(());
+        }
+        self.save(key, None)
+    }
+
     fn save(&mut self, key: &str, model: Option<String>) -> Result<()> {
         let choices = self
             .choices

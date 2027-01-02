@@ -20,7 +20,7 @@ use service::{Service, Start};
 use crate::app::{Abort, App, INSET};
 use crate::fuzzy;
 use crate::picker;
-use crate::runs::Place;
+use crate::runs::{Listed, Place};
 use crate::theme;
 
 /// How many are shown at once: typing more finds the others.
@@ -295,6 +295,7 @@ impl App {
     /// Where the files are that the message being written can point at.
     fn file_source(&self, cx: &gpui_kit::App) -> Option<Source> {
         match self.shown_run(cx) {
+            Some(run) if run.coordinator => self.project_files(run),
             Some(run) if run.id.place == Place::Here => run.workspace.clone().map(Source::Folder),
             Some(run) => {
                 let runs = self.runs.cloud().runs();
@@ -321,11 +322,29 @@ impl App {
         }
     }
 
+    /// Those the conversation of a project can point its runs at. It has none
+    /// of its own, and of several folders nobody could tell which is meant.
+    fn project_files(&self, run: &Listed) -> Option<Source> {
+        let [only] = &self.projects.for_run(run)?.workspaces[..] else {
+            return None;
+        };
+        Some(match run.id.place {
+            Place::Here => Source::Folder(PathBuf::from(&only.location)),
+            Place::Cloud => Source::GitHub {
+                repo: only.location.clone(),
+                branch: only.branch.clone(),
+            },
+        })
+    }
+
     /// A cloud repository or a branch not yet checked out has no local
-    /// skills directory, and a run without a folder is in no project. Never
+    /// skills directory, and a run without a folder has none to look in. Never
     /// substitute the folder of a different chat.
     pub(crate) fn skill_workspace(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
-        if self.shown_run(cx).is_some_and(|run| run.plain) {
+        if self
+            .shown_run(cx)
+            .is_some_and(|run| run.plain && !run.coordinator)
+        {
             return None;
         }
         match self.file_source(cx) {
@@ -576,6 +595,11 @@ impl App {
                 Some(_) => None,
             },
             _ if self.file_source(cx).is_none() => Some(match self.shown {
+                Some(_) if self.shown_run(cx).is_some_and(|run| run.coordinator) => {
+                    "The project doesn’t have just one folder or repository, so there are no \
+                     files to list. You can still write where one is."
+                        .into()
+                }
                 Some(_) => "The files of this run are not known yet.".into(),
                 None if self.place == Place::Here => {
                     "No folder is chosen, so there are no files to list. You can still write \

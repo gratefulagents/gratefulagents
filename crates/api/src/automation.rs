@@ -1,5 +1,6 @@
-//! A saved prompt that starts a fresh run on the Mac or in the cloud. Only
-//! edits change the version: an open editor survives a scheduled run.
+//! A saved prompt that starts a fresh run on the Mac or in the cloud, or goes
+//! to a project's conversation. Only edits change the version: an open editor
+//! survives a scheduled run.
 
 mod agent;
 mod repeat;
@@ -8,10 +9,11 @@ pub use repeat::{DAYS, Repeat};
 
 use croner::Cron;
 use jiff::Timestamp;
+use runner_core::project::Listing;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Code, Error, NewRun, Result};
+use crate::{Code, Error, NewRun, Result, repository};
 
 pub fn local_timezone() -> String {
     jiff::tz::TimeZone::system()
@@ -57,9 +59,58 @@ pub struct Spec {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     Empty,
-    Folder { folder: String },
-    Worktree { folder: String, branch: String },
-    Repository { repo: String, branch: String },
+    /// The same, but the runs are in the project.
+    InProject {
+        project: String,
+    },
+    Folder {
+        folder: String,
+    },
+    Worktree {
+        folder: String,
+        branch: String,
+    },
+    Repository {
+        repo: String,
+        branch: String,
+    },
+    /// No run of its own: the project's conversation is sent the prompt.
+    Project {
+        project: String,
+    },
+}
+
+impl Target {
+    /// The project it names. It has no other place, so it goes with that.
+    pub fn project(&self) -> Option<&str> {
+        match self {
+            Self::InProject { project } | Self::Project { project } => Some(project),
+            _ => None,
+        }
+    }
+
+    /// Whether it is for `project`: it names it, or works in one of its folders
+    /// or repositories.
+    pub fn is_in(&self, project: &Listing) -> bool {
+        let mut members = project.workspaces.iter().map(|w| &w.location);
+        match self {
+            Self::Empty => false,
+            Self::Folder { folder } | Self::Worktree { folder, .. } => {
+                members.any(|at| at == folder)
+            }
+            Self::Repository { repo, .. } => {
+                let repo = repository(repo);
+                members.any(|at| repository(at) == repo)
+            }
+            Self::InProject { project: id } | Self::Project { project: id } => *id == project.id,
+        }
+    }
+
+    /// The archived one of `projects` that it is for, so that it rests.
+    pub fn archived<'a>(&self, projects: &'a [Listing]) -> Option<&'a Listing> {
+        let mut archived = projects.iter().filter(|project| project.archived);
+        archived.find(|project| self.is_in(project))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +131,8 @@ pub enum Action {
     Pause,
     Resume,
     Delete,
-    /// The caller picks the run id just as for an ordinary new run.
+    /// The caller picks the run id just as for an ordinary new run. A
+    /// conversation that is there already keeps its own.
     Run {
         run: String,
     },
@@ -88,6 +140,10 @@ pub enum Action {
 
 fn bad(why: &str) -> Error {
     Error::new(Code::BadRequest, why)
+}
+
+fn valid(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
 pub fn busy() -> Error {
@@ -121,6 +177,18 @@ impl Spec {
         next_after(&self.cron, &self.timezone, now)
     }
 
+    /// What a run starts with. Sent to a conversation, it says where it is
+    /// from, as the user did not write it there themselves.
+    pub fn words(&self) -> String {
+        match self.target {
+            Target::Project { .. } => {
+                let Self { name, prompt, .. } = self;
+                format!("Scheduled by the automation “{name}”:\n\n{prompt}")
+            }
+            _ => self.prompt.clone(),
+        }
+    }
+
     fn check(&mut self) -> Result<()> {
         self.name = self.name.trim().to_owned();
         if self.name.is_empty()
@@ -146,12 +214,16 @@ impl Spec {
         self.effort = new.effort;
         self.timezone = self.timezone.trim().to_owned();
         self.cron = self.cron.split_whitespace().collect::<Vec<_>>().join(" ");
-        Ok(())
+        match self.target.project() {
+            Some(project) if !valid(project) => Err(bad("Choose a project.")),
+            _ => Ok(()),
+        }
     }
 
+    /// The run it starts, or the conversation if the project has none.
     pub fn cloud_run(&self) -> Result<NewRun> {
         let (repo, branch) = match &self.target {
-            Target::Empty => ("", ""),
+            Target::Empty | Target::InProject { .. } | Target::Project { .. } => ("", ""),
             Target::Repository { repo, branch } => {
                 let url = reqwest::Url::parse(repo.trim())
                     .map_err(|_| bad("Enter a repository’s https address."))?;
@@ -170,7 +242,8 @@ impl Spec {
         };
         NewRun {
             effort: self.effort.clone(),
-            ..NewRun::new(repo, branch, &self.prompt, &self.model)
+            project: self.target.project().map(Into::into),
+            ..NewRun::new(repo, branch, &self.words(), &self.model)
         }
         .checked()
     }
@@ -214,7 +287,6 @@ impl Change {
     }
 
     pub fn checked(mut self) -> Result<Self> {
-        let valid = |id: &str| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id);
         if !valid(&self.id) || self.version < 0 {
             return Err(bad("Check the automation’s id and version."));
         }
@@ -286,6 +358,32 @@ mod tests {
         assert_eq!(next("2026-03-06T13:59:59.999Z"), ms("2026-03-06T14:00:00Z"));
         assert_eq!(next("2026-03-06T14:00:00Z"), ms("2026-03-09T13:00:00Z"));
         assert_eq!(next("2026-10-30T13:00:00Z"), ms("2026-11-02T14:00:00Z"));
+    }
+
+    #[test]
+    fn what_goes_to_a_conversation_says_where_it_is_from() {
+        let mut spec = Spec {
+            name: "Morning check".into(),
+            prompt: "What needs me today?".into(),
+            model: "gpt-test".into(),
+            effort: None,
+            target: Target::Empty,
+            cron: "0 9 * * *".into(),
+            timezone: "UTC".into(),
+        };
+        assert_eq!(spec.words(), "What needs me today?");
+        let project = Uuid::now_v7().to_string();
+        spec.target = Target::Project { project };
+        let said = "Scheduled by the automation “Morning check”:\n\nWhat needs me today?";
+        assert_eq!(spec.words(), said);
+        let change = Change::create(spec.clone()).checked_cloud();
+        assert!(change.is_ok());
+        assert_eq!(spec.cloud_run().unwrap().prompt, said);
+        spec.target = Target::Project {
+            project: "acme".into(),
+        };
+        let change = Change::create(spec).checked();
+        assert_eq!(change.unwrap_err().code, Code::BadRequest);
     }
 
     #[test]

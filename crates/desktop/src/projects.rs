@@ -2,12 +2,14 @@
 //! a run in a workspace changes the new-run default.
 
 mod context;
+mod manage;
 mod models;
 mod overview;
+mod servers;
 mod workspaces;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use api::automation::Target;
@@ -71,7 +73,7 @@ pub(crate) fn source(target: &Target) -> String {
         Target::Folder { folder } | Target::Worktree { folder, .. } => {
             crate::app::short(Path::new(folder))
         }
-        Target::Empty => String::new(),
+        Target::Empty | Target::InProject { .. } | Target::Project { .. } => String::new(),
     }
 }
 
@@ -91,7 +93,7 @@ pub(crate) fn same(a: &Target, b: &Target) -> bool {
             Target::Folder { folder: a } | Target::Worktree { folder: a, .. },
             Target::Folder { folder: b } | Target::Worktree { folder: b, .. },
         ) => Path::new(a) == Path::new(b),
-        _ => false,
+        _ => a.project().is_some() && a.project() == b.project(),
     }
 }
 
@@ -234,16 +236,19 @@ impl Main {
         let Some(run) = self.list.iter().find(|run| run.id == *id) else {
             return;
         };
-        let Some(target) = location(run) else { return };
-        let listing = self
-            .projects
-            .for_run(run)
-            .cloned()
-            .unwrap_or_else(|| Listing {
-                id: String::new(),
-                name: String::new(),
+        let listing = match (self.projects.for_run(run), &run.project, location(run)) {
+            (Some(listing), ..) => listing.clone(),
+            // The projects aren't read yet.
+            (None, Some(id), _) => Listing {
+                id: id.clone(),
+                ..Listing::default()
+            },
+            (None, None, Some(target)) => Listing {
                 workspaces: vec![workspaces::workspace(&target)],
-            });
+                ..Listing::default()
+            },
+            (None, None, None) => return,
+        };
         self.project_page(id.place, listing, Some((id.id.clone(), reply)), window, cx);
     }
 
@@ -261,11 +266,7 @@ impl Main {
             .map(|w| target(w, place))
             .collect();
         let first = targets.first().map(source).unwrap_or_default();
-        let name = if listing.name.is_empty() {
-            first.rsplit('/').next().unwrap_or(&first).to_owned()
-        } else {
-            listing.name.clone()
-        };
+        let name = listing.title();
         let (address, key) = if listing.id.is_empty() {
             let Some((run, _)) = run.as_ref() else { return };
             (Address::Run(run.clone()), self.project_key(place, &first))
@@ -363,9 +364,27 @@ impl Page {
         self.store.place == Place::Cloud
     }
 
+    /// By the project it was started for, or else its folder or repository.
     fn contains(&self, run: &Listed) -> bool {
-        run.id.place == self.store.place
-            && location(run).is_some_and(|t| self.targets.iter().any(|member| same(&t, member)))
+        let member = match (&run.project, &self.store.address) {
+            (Some(project), Address::Project(own)) => project == own,
+            (Some(_), Address::Run(_)) => false,
+            (None, _) => {
+                location(run).is_some_and(|t| self.targets.iter().any(|member| same(&t, member)))
+            }
+        };
+        member && run.id.place == self.store.place
+    }
+
+    /// What its automations can be for: its folders or repositories, and its
+    /// conversation.
+    fn scope(&self) -> Vec<Target> {
+        let mut scope = self.targets.clone();
+        if let Address::Project(project) = &self.store.address {
+            let project = project.clone();
+            scope.push(Target::Project { project });
+        }
+        scope
     }
 
     fn select(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -380,16 +399,18 @@ impl Page {
         if tab == OVERVIEW {
             self.check_changes(false, cx);
         }
+        if tab == WORKSPACES {
+            self.read_servers();
+        }
         if tab == AUTOMATIONS
             && self.schedules.is_none()
-            && !self.targets.is_empty()
             && let Some(main) = self.main.upgrade()
         {
             let draft = main.read(cx).schedule_drafts.get(&self.key).cloned();
             let schedules = draft.unwrap_or_else(|| {
                 cx.new(|cx| automations::Page::new(&main, self.store.place, window, cx))
             });
-            schedules.update(cx, |page, cx| page.for_project(self.targets.clone(), cx));
+            schedules.update(cx, |page, cx| page.for_project(self.scope(), cx));
             cx.subscribe(&schedules, |_, _, run: &RunId, cx| {
                 cx.emit(Open {
                     run: run.clone(),
@@ -469,7 +490,7 @@ impl Page {
         });
         let mut editor = Editor::new(&notes, other, window, cx);
         if let Some((run, reply)) = self.reply.take() {
-            let text = editor.decide(&reply, Some(run), window, cx);
+            let text = editor.decide(&reply, Some(run), None, window, cx);
             text.update(cx, |input, cx| input.focus(window, cx));
             self.notice = Some(
                 "The reply is now a decision below. Cut it down to what was decided, then save."
@@ -495,6 +516,7 @@ impl Page {
         if mine == project.notes {
             return;
         }
+        let mine = context::dated(mine, &project.notes);
         if let Err(error) = mine.check() {
             editor.checked = true;
             self.error = Some(error.to_string().into());
@@ -510,12 +532,16 @@ impl Page {
         let notes = mine.clone();
         let writing = tokio::spawn(async move {
             let error = match store.write(version, &notes).await {
-                Ok(project) => return Ok(project),
+                // An older server keeps it without the days and names.
+                Ok(project) => return Ok((project, true)),
                 Err(error) => error,
             };
             // Someone else saved first, or the answer to this save was lost.
             match store.read().await {
-                Ok(project) if project.version != version => Ok(project),
+                Ok(project) if project.version != version => {
+                    let saved = project.notes == notes;
+                    Ok((project, saved))
+                }
                 _ => Err(error),
             }
         });
@@ -524,17 +550,21 @@ impl Page {
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(project) if project.notes == mine => {
+                    Ok((project, true)) => {
                         this.apply_listing(&project, window, cx);
                         if let Some(editor) = &mut this.editor {
                             editor.settle(&project.notes, window, cx);
                         }
+                        this.notice = (project.notes.labels != mine.labels).then(|| {
+                            "Your server left out the names of your references, as it is older \
+                             than this app. Update it, then add them again."
+                                .into()
+                        });
                         this.project = Some(project);
-                        this.notice = None;
                         this.saved = true;
                         this.touched(cx);
                     }
-                    Ok(project) => {
+                    Ok((project, false)) => {
                         this.apply_listing(&project, window, cx);
                         let (notes, other) = context::merge(&base, &mine, &project.notes);
                         this.editor = Some(Editor::new(&notes, other, window, cx));
@@ -632,18 +662,20 @@ impl Page {
             Address::Project(id) => Some(id.clone()),
             Address::Run(_) => None,
         };
-        match self.targets.first() {
-            Some(Target::Worktree { folder, .. }) => {
-                let runs = app.runs.clone();
-                let model = model.to_owned();
-                let folder = folder.clone();
+        let first = self.targets.first().map(workspaces::workspace);
+        match self.store.place {
+            Place::Here => {
+                let (runs, model) = (app.runs.clone(), model.to_owned());
+                let folder = first.map(|first| PathBuf::from(first.location));
                 Ok(tokio::spawn(async move {
-                    runs.coordinate_here(project.as_deref(), Path::new(&folder), &model, &text)
+                    runs.coordinate_here(project.as_deref(), folder.as_deref(), &model, &text)
                         .await
                 }))
             }
-            Some(Target::Repository { repo, branch }) => {
+            Place::Cloud => {
                 let client = self.store.server()?.clone();
+                let first = first.unwrap_or_default();
+                let (repo, branch) = (&first.location, &first.branch);
                 let new = app
                     .runs
                     .cloud_request(repo, branch, text.into(), Some(model))?;
@@ -655,7 +687,6 @@ impl Page {
                     Ok(run.id)
                 }))
             }
-            _ => anyhow::bail!("Choose a project first."),
         }
     }
 
@@ -665,7 +696,7 @@ impl Page {
             true => ("in the cloud", "repositories"),
             false => ("on this Mac", "folders"),
         };
-        match self.targets.as_slice() {
+        let about = match self.targets.as_slice() {
             [] => format!("No {more} yet"),
             [one] if self.in_cloud() => format!("{}, {place}", source(one)),
             [one] => source(one),
@@ -673,12 +704,16 @@ impl Page {
             [one, rest @ ..] => {
                 format!("{} and {} other {more} {place}", called(one), rest.len())
             }
+        };
+        match self.project.as_ref().is_some_and(|p| p.archived) {
+            true => format!("Archived · {about}"),
+            false => about,
         }
     }
 
     /// Starts a run: at once if there is only one workspace, and else in the
     /// one that is chosen from a menu.
-    fn new_run(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn new_run(&self, cx: &Context<Self>) -> AnyElement {
         let new = Button::new("project-new-run")
             .small()
             .outline()
@@ -686,13 +721,11 @@ impl Page {
             .label("New run")
             .accessibility_label(format!("Start a run in {}", self.name))
             .disabled(self.project.is_none());
-        let new = match self.targets.as_slice() {
-            [] => return None,
-            [_] => new
+        match self.targets.as_slice() {
+            [] | [_] => new
                 .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(one) = this.targets.first().cloned() {
-                        this.new_in(&one, window, cx);
-                    }
+                    let only = this.targets.first().cloned().unwrap_or(Target::Empty);
+                    this.new_in(&only, window, cx);
                 }))
                 .into_any_element(),
             many => {
@@ -711,8 +744,7 @@ impl Page {
                     })
                     .into_any_element()
             }
-        };
-        Some(new)
+        }
     }
 
     fn tabs(&self, app: &Main, cx: &Context<Self>) -> TabBar {
@@ -767,7 +799,7 @@ impl Page {
             .line_height(px(20.))
             .text_color(cx.theme().muted_foreground)
             .child(self.about());
-        let title = settings::title(self.name.clone(), "", self.new_run(cx), cx).child(about);
+        let title = settings::title(self.name.clone(), "", Some(self.new_run(cx)), cx).child(about);
         v_flex()
             .flex_none()
             .border_b_1()
@@ -828,7 +860,7 @@ impl Render for Page {
         let app = main.read(cx);
         let editing = self.tab == CONTEXT && self.editor.is_some();
         let body = match (self.tab, &self.schedules) {
-            (AUTOMATIONS, Some(schedules)) if !self.targets.is_empty() => div()
+            (AUTOMATIONS, Some(schedules)) => div()
                 .size_full()
                 .child(schedules.clone())
                 .into_any_element(),
@@ -845,7 +877,6 @@ impl Render for Page {
                         _ if self.project.is_none() => div(),
                         CONTEXT => self.context(app, cx),
                         WORKSPACES => self.workspaces(app, cx),
-                        _ if self.targets.is_empty() => self.no_workspaces(cx),
                         _ => self.overview(app, cx),
                     });
                 settings::scroll("project-content", &self.scroll, parts).into_any_element()

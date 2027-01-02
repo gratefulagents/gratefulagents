@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -122,7 +123,7 @@ pub struct Question {
     /// Whether it happens in the run's folder, rather than at a server.
     pub here: bool,
     /// What the scope is, for a step in the user's project.
-    pub about: Option<&'static str>,
+    pub about: Option<String>,
     /// Exactly what would be allowed.
     pub scope: String,
     /// What a patch would change in the files that names.
@@ -321,6 +322,8 @@ pub struct Conversation {
     items: Vec<Item>,
     /// The items of each turn undone that can still be redone, the last last.
     undone: Vec<Vec<Item>>,
+    /// What the runs are called, one of which it may ask about.
+    titles: HashMap<String, String>,
     /// Whether the run works or asks: if not, what it did not finish never
     /// will be.
     at_work: bool,
@@ -354,6 +357,7 @@ impl Conversation {
             beside: Beside::default(),
             items: Vec::new(),
             undone: Vec::new(),
+            titles: HashMap::new(),
             at_work: true,
             rested: false,
             thinking: String::new(),
@@ -387,6 +391,15 @@ impl Conversation {
         // Some rows name a subagent.
         self.rows_changed |= self.beside.listed(run);
         self.beside_changed = true;
+    }
+
+    /// Take in what all the runs are called now.
+    pub fn named(&mut self, runs: &[Run]) {
+        let titles = runs.iter().map(|run| (run.id.clone(), run.title.clone()));
+        let titles = titles.collect();
+        let asks = |item: &Item| matches!(&item.what, What::Did(did) if did.question.is_some());
+        self.rows_changed |= self.titles != titles && self.items.iter().any(asks);
+        self.titles = titles;
     }
 
     /// Say whether the run works or asks now.
@@ -664,7 +677,7 @@ impl Conversation {
         let item = &self.items[at];
         match &item.what {
             What::Did(did) => match &did.question {
-                Some(question) => Row::Asked(question.clone()),
+                Some(question) => Row::Asked(self.asked(did, question)),
                 None => Row::Call(self.call(at, did)),
             },
             What::Said {
@@ -703,6 +716,17 @@ impl Conversation {
             },
             What::Undone => Row::Undone,
             What::End => unreachable!("it has no row"),
+        }
+    }
+
+    /// `question` with what the run is called that it is about, if another.
+    fn asked(&self, did: &Did, question: &Question) -> Question {
+        let run = project::asks_about(&did.call.name, &question.scope);
+        let title = run.and_then(|run| self.titles.get(run));
+        let about = words::proposal(&did.call.name, title.map(String::as_str));
+        Question {
+            about: about.map(|(about, _)| about),
+            ..question.clone()
         }
     }
 
@@ -987,7 +1011,8 @@ impl Conversation {
                 if let Some(did) = self.did(&call_id) {
                     did.asked_at = at;
                     let apart = Reason::of(&did.call, &reason);
-                    let (about, yes) = proposal(&tool);
+                    let proposal = words::proposal(&tool, None);
+                    let (about, yes) = proposal.unzip();
                     did.question = Some(Question {
                         event: seq,
                         asks: apart.asks.to_owned(),
@@ -999,7 +1024,7 @@ impl Conversation {
                         scope,
                         patch: (did.line.kind == Kind::Edit)
                             .then(|| words::argument(&did.call, "patch")),
-                        yes,
+                        yes: yes.unwrap_or("Allow once"),
                         only: only_in_app(&tool, &secrets),
                     });
                 }
@@ -1028,7 +1053,15 @@ impl Conversation {
             }
             // The user wrote to it, and so went on.
             Event::Subagent { .. } => self.keep_undone(),
-            Event::Reported { .. } => {}
+            Event::Reported {
+                text,
+                run: Some(run),
+                ..
+            } => {
+                let told = Line::reported(&run, &text).0.doing();
+                self.items.push(item(note(told, run.status == "failed")));
+            }
+            Event::Reported { run: None, .. } => {}
             Event::Undone { from, .. } => {
                 let said =
                     |item: &Item| item.event == from && matches!(item.what, What::Said { .. });
@@ -1066,22 +1099,6 @@ impl Conversation {
         let started = all.find(|did| did.left == Some(session))?;
         Some(started.line.subject.clone())
     }
-}
-
-/// What the scope of a question about `tool` is, for a step in the user's
-/// project, and what a yes to it does.
-fn proposal(tool: &str) -> (Option<&'static str>, &'static str) {
-    let (about, yes) = match tool {
-        project::START => ("The new run’s task:", "Start run"),
-        project::MESSAGE => ("The run, and your message to it:", "Send message"),
-        project::STOP => ("The run to stop:", "Stop run"),
-        project::REMEMBER => (
-            "The decision, as every run here would read it:",
-            "Save decision",
-        ),
-        _ => return (None, "Allow once"),
-    };
-    (Some(about), yes)
 }
 
 fn note(text: impl Into<String>, failed: bool) -> What {
@@ -1941,11 +1958,48 @@ mod tests {
             };
             (question.about, question.yes, question.here, question.only)
         };
-        let start = (Some("The new run’s task:"), "Start run", false, None);
+        let start = (Some("The new run’s task:".into()), "Start run", false, None);
         assert_eq!(ask(project::START), start);
-        let stop = (Some("The run to stop:"), "Stop run", false, None);
-        assert_eq!(ask(project::STOP), stop);
         assert_eq!(ask("shell"), (None, "Allow once", true, None));
+    }
+
+    #[test]
+    fn a_question_about_another_run_says_what_that_is_called() {
+        let mut run = Conversation::new(None);
+        let stop = call("a", project::STOP, json!({"run": "7a"}));
+        let asked = asked("a", project::STOP, "Run 7a", "Stop this run?");
+        saved(&mut run, &[reply("", vec![stop]), asked]);
+        let about = |run: &mut Conversation| match run.change().rows?.now.pop() {
+            Some(Row::Asked(question)) => question.about,
+            row => panic!("{row:?}"),
+        };
+        assert_eq!(about(&mut run).as_deref(), Some("The run to stop:"));
+        let login = Run {
+            id: "7a".into(),
+            title: "Fix the login".into(),
+            ..at_work()
+        };
+        run.named(std::slice::from_ref(&login));
+        let named = "The run to stop, “Fix the login”:";
+        assert_eq!(about(&mut run).as_deref(), Some(named));
+        run.named(&[login]);
+        assert_eq!(about(&mut run), None, "it was sent already");
+    }
+
+    #[test]
+    fn a_run_that_was_given_work_says_how_that_ended() {
+        let report = project::report("7a", "Fix the login", "failed", &[]);
+        let Event::Reported { text, .. } = &report else {
+            unreachable!()
+        };
+        let of_subagent = Event::Reported {
+            call_id: "a".into(),
+            text: text.clone(),
+            run: None,
+        };
+        let rows = shown(&[Event::user("Fix it"), of_subagent, report]);
+        assert_eq!(told(&rows), ["you: Fix it", "Run failed: Fix the login"]);
+        assert!(matches!(rows[1], Row::Note { failed: true, .. }));
     }
 
     #[test]
@@ -1992,6 +2046,7 @@ mod tests {
             updated_at: 0,
             commands: Vec::new(),
             subagents: Default::default(),
+            reports: false,
         }
     }
 

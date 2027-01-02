@@ -1,15 +1,15 @@
 //! The app edits the notes, the name and the repositories, not the role. A
 //! runner can only ask for an action approved in its own conversation.
 
-use runner_core::event::Event;
+use runner_core::event::{Event, Image};
+use runner_core::picture::Picture;
 use runner_core::project::{
-    Action, MAX_WORKERS, MAX_WORKSPACES, Notes, Organize, Project, Workspace, approved,
+    Action, MAX_WORKERS, MAX_WORKSPACES, Notes, OTHER_SERVERS, Organize, Project, Start, Workspace,
+    approved, images, reports, wakes,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Code, Error, NewRun, Result, Run, Status, check_place, not_allowed, repository};
-
-pub const TITLE: &str = "Project conversation";
+use crate::{Code, Error, NewRun, Result, Run, Status, check_place, repository, title};
 
 pub fn key(repo: &str) -> Result<String> {
     let key = repository(repo);
@@ -44,9 +44,10 @@ impl Update {
     }
 }
 
-pub fn remember(project: &mut Project, text: &str, run: &str) -> Result<()> {
+/// Make the change to the notes that `action` is, which the user allowed `run`.
+pub fn change(project: &mut Project, action: &Action, run: &str, at: i64) -> Result<()> {
     let version = next_version(project)?;
-    project.notes.remember(text, run).map_err(invalid)?;
+    project.notes.apply(action, run, at).map_err(invalid)?;
     project.version = version;
     Ok(())
 }
@@ -79,7 +80,10 @@ pub fn organized(change: Organize) -> Result<Organize> {
             id,
             workspace: cloud(workspace)?,
         },
-        Organize::Rename { id, name } => Organize::Rename { id, name },
+        Organize::Rename { .. }
+        | Organize::Archive { .. }
+        | Organize::Servers { .. }
+        | Organize::Delete { .. } => change,
     })
 }
 
@@ -131,6 +135,14 @@ pub fn gone() -> Error {
     Error::new(Code::NotFound, "This project is not on this server.")
 }
 
+pub fn just_changed() -> Error {
+    Error::new(Code::Conflict, "The project just changed. Try again.")
+}
+
+pub fn other_servers() -> Error {
+    Error::new(Code::Conflict, OTHER_SERVERS)
+}
+
 pub fn taken() -> Error {
     Error::new(Code::Conflict, "This repository is already in a project.")
 }
@@ -151,6 +163,35 @@ pub fn in_use() -> Error {
     )
 }
 
+/// As for [`in_use`], before the project itself goes.
+pub fn has_runs() -> Error {
+    Error::new(
+        Code::Conflict,
+        "This project has runs. Delete them first, or archive the project to keep them.",
+    )
+}
+
+/// As for [`in_use`], of a Slack that goes by the project.
+pub fn has_slack() -> Error {
+    Error::new(
+        Code::Conflict,
+        "This project has its own Slack. Disconnect that first, or use it for all other runs.",
+    )
+}
+
+/// Whether `run` is one of `project`, its conversation included: by the
+/// project it was started for or, as for most, by its repository.
+pub fn belongs(project: &Project, run: &Run) -> bool {
+    match &run.project {
+        Some(id) => project.id.as_ref() == Some(id),
+        None => project.workspaces.iter().any(|w| on(w, run)),
+    }
+}
+
+fn on(workspace: &Workspace, run: &Run) -> bool {
+    !run.repo.is_empty() && repository(&workspace.location) == repository(&run.repo)
+}
+
 /// Where `run` can start workers, if it is the project's conversation. An
 /// address from before can hold a password, which no pod gets to see here.
 pub fn choices(project: &Project, run: &Run) -> Vec<Workspace> {
@@ -159,29 +200,36 @@ pub fn choices(project: &Project, run: &Run) -> Vec<Workspace> {
 }
 
 /// What the agent of `own` calls `other`, or None if it may not look back in
-/// it. The project's conversation sees its repositories, others only theirs.
-pub fn look_back(own: &Run, members: &[Workspace], other: &Run) -> Option<String> {
-    let repo = repository(&other.repo);
-    if repo.is_empty() || other.id == own.id {
-        return None;
-    }
-    let same = repo == repository(&own.repo);
-    let member = members.iter().find(|w| repository(&w.location) == repo);
-    let sees = if own.coordinator {
-        same || member.is_some()
-    } else {
-        // The conversation can quote runs on other repositories, also on
-        // ones that are no longer in the project.
-        same && !other.coordinator
+/// it. The conversation sees all of its `project`, others only the runs on
+/// their repository or, without one, those of the project that have none.
+pub fn look_back(own: &Run, project: &Project, other: &Run) -> Option<String> {
+    let sees = match (own.repo.is_empty(), other.repo.is_empty()) {
+        // It can quote runs on other repositories, also on ones that are no
+        // longer in the project.
+        _ if other.coordinator => false,
+        _ if own.coordinator => belongs(project, other),
+        (false, false) => repository(&own.repo) == repository(&other.repo),
+        (true, true) => own.project.is_some() && own.project == other.project,
+        _ => false,
     };
-    if !sees {
+    if !sees || other.id == own.id {
         return None;
     }
-    let place = member.filter(|w| own.coordinator && members.len() > 1 && w.check().is_ok());
-    Some(match place {
-        Some(workspace) => format!("{} in {}", other.title, workspace.label()),
+    let mut members = project.workspaces.iter().filter(|w| w.check().is_ok());
+    let member = members.find(|w| on(w, other)).map(Workspace::label);
+    let place = match other.repo.is_empty() {
+        true => Some("an empty folder".into()),
+        false => member.filter(|_| project.workspaces.len() > 1),
+    };
+    Some(match place.filter(|_| own.coordinator) {
+        Some(place) => format!("{} in {place}", other.title),
         None => other.title.clone(),
     })
+}
+
+/// What its conversation is called, until the user calls it something else.
+pub fn conversation(project: &Project) -> String {
+    title(&project.title())
 }
 
 pub fn exists() -> Error {
@@ -208,39 +256,75 @@ pub struct Review {
 }
 
 impl Call {
-    pub fn check(&self, events: &[Event], coordinator: bool) -> Result<()> {
+    /// Whether the user approved it, with the `project` as it is now.
+    pub fn check(&self, events: &[Event], coordinator: bool, project: &Project) -> Result<()> {
         if !coordinator && !matches!(self.action, Action::Remember { .. }) {
             return Err(Error::new(
                 Code::Forbidden,
                 "Only the project conversation can direct other runs.",
             ));
         }
-        if !approved(events, &self.call_id, &self.action) {
-            return Err(not_allowed());
+        let (notes, workspaces) = (&project.notes, &project.workspaces);
+        if !approved(events, &self.call_id, &self.action, notes, workspaces) {
+            return Err(Error::new(Code::Forbidden, self.action.unapproved()));
         }
         Ok(())
     }
 }
 
-/// A worker for the conversation `run`, where the user approved it. That is
-/// looked up in the project as it is now, never taken from the runner.
-pub fn worker(
-    run: &Run,
-    project: &Project,
-    workspace: Option<&str>,
-    prompt: &str,
-) -> Result<NewRun> {
-    let (repo, branch) = match (workspace, &project.workspaces[..]) {
-        // The only one is the conversation's own, and so is the branch.
-        (None, [] | [_]) => (&run.repo, &run.branch),
-        _ => {
-            let target = project.destination(workspace).map_err(invalid)?;
-            (&target.location, &target.branch)
-        }
+/// A worker for the conversation `own`, as the user approved it, without its
+/// images. Where it works is looked up in the project as it is now, never
+/// taken from the runner.
+pub fn worker(own: &Run, project: &Project, start: &Start) -> Result<NewRun> {
+    let place = match (&start.workspace, &project.workspaces[..]) {
+        // Its address can be one from before, which no agent may see.
+        (None, [only]) if on(only, own) => Some(only),
+        (workspace, _) => project.destination(workspace.as_deref()).map_err(invalid)?,
     };
-    let mut new = NewRun::new(repo, branch, prompt, &run.model);
-    new.effort = run.effort.clone();
+    let (repo, branch) = place.map_or(("", ""), |w| (&w.location, &w.branch));
+    let choice = start.choice(&own.model, own.effort.as_deref());
+    let mut new = NewRun::new(repo, branch, &start.prompt, &choice.model);
+    new.effort = choice.effort;
+    new.project = project.id.clone().filter(|_| place.is_none());
     new.checked()
+}
+
+/// Those of the user's images in the conversation of `events` that go along
+/// with `action`.
+pub fn passed_on(action: &Action, events: &[Event]) -> Vec<Image> {
+    match action.takes_images() {
+        true => images(events),
+        false => Vec::new(),
+    }
+}
+
+/// `images` as they are to be sent, or why they can't be.
+pub fn pictures(images: Vec<Option<Picture>>) -> Result<Vec<Picture>> {
+    let lost = || {
+        let message = "An image can’t be read any more. Leave out images.";
+        Error::new(Code::BadRequest, message)
+    };
+    let images: Option<Vec<_>> = images.into_iter().collect();
+    images.ok_or_else(lost)
+}
+
+/// Whether the conversation that gave `run` work is to hear how that ended.
+pub fn told(run: &Run, events: &[Event]) -> bool {
+    let over = !matches!(run.status, Status::Running | Status::Asking | Status::Moved);
+    run.delegated && over && reports(events)
+}
+
+/// The report on `run` for the conversation of `lead`, and whether that is to
+/// go on with it.
+pub fn report(run: &Run, events: &[Event], lead: &[Event]) -> (Event, bool) {
+    let status = format!("{:?}", run.status).to_lowercase();
+    let report = runner_core::project::report(&run.id, &run.title, &status, events);
+    (report, wakes(lead, &run.id, &status))
+}
+
+/// Whether `input` is a report on `run`, which a later one takes the place of.
+pub fn reports_on(input: &Event, run: &str) -> bool {
+    matches!(input, Event::Reported { run: Some(ended), .. } if ended.run == run)
 }
 
 pub fn room(active: usize) -> Result<()> {

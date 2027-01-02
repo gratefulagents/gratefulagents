@@ -292,7 +292,8 @@ async fn a_project_worker_starts_only_after_approval_in_a_fresh_copy_of_head() -
         .create_coordinator(&web, "gpt-test", "Start a worker")
         .await?;
     assert_eq!(fixture.over(&lead).await.status, Status::Asking);
-    assert!(fixture.copies().is_empty());
+    // Only the conversation's own, which is empty.
+    assert_eq!(fixture.copies().len(), 1);
     let notes = runner_core::project::Notes {
         brief: "Preserve old links.".into(),
         ..Default::default()
@@ -378,7 +379,7 @@ async fn a_worker_starts_in_the_folder_the_user_approved() -> anyhow::Result<()>
     };
     let project = app.organize_project(&attach).await?;
     let lead = app
-        .create_project_coordinator(&id, &web, "gpt-test", "Start a worker")
+        .create_project_coordinator(&id, "gpt-test", "Start a worker")
         .await?;
     assert_eq!(fixture.over(&lead).await.status, Status::Asking);
     let mut updates = app.watch_run(&lead.id, 0);
@@ -401,7 +402,7 @@ async fn a_worker_starts_in_the_folder_the_user_approved() -> anyhow::Result<()>
     assert!(refused, "with two folders, it has to say which");
     assert_eq!(asked, "copy");
     assert!(scope.contains(&label), "{scope}");
-    assert!(fixture.copies().is_empty());
+    assert_eq!(fixture.copies().len(), 1);
     app.answer(&lead.id, "copy", runner_core::event::Answer::Once)
         .await?;
     assert_eq!(fixture.over(&lead).await.status, Status::Done);

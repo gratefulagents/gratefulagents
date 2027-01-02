@@ -586,7 +586,8 @@ async fn run(
                 true => Servers::default(),
             }),
             setup: Some(setup as runner_core::setup::Shared),
-            past: (!repo::plain(&loaded.run))
+            // A run without a repository can still be in a project with others.
+            past: (!plain || loaded.project_notes.is_some())
                 .then(|| Arc::new(Others(client.clone())) as runner_core::past::Shared),
             // As the server has it now, so a new token works from the user's
             // next message on.

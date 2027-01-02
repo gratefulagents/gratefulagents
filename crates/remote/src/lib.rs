@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use api::automation::{self, Occurrence};
-use api::{Code, Error, Result, Status, Update};
+use api::{Code, Error, News, Result, Status, Update};
 use aws_lc_rs::{digest::SHA256, rand};
 use runner_core::Provider;
 use runner_core::changes::Changes;
@@ -231,6 +231,18 @@ pub struct Run {
     pub commands: Vec<String>,
     #[serde(skip)]
     pub subagents: BTreeMap<String, String>,
+    /// Whether the conversation of its project gave it its work, and so tells
+    /// the user how it ended.
+    #[serde(skip)]
+    pub reports: bool,
+}
+
+impl Run {
+    /// What the user is to hear of it, which was as `before`.
+    fn news(&self, before: (Status, bool)) -> Option<News> {
+        let news = News::of(before, (self.status, self.asks));
+        news.filter(|news| !news.is_reported() || !self.reports)
+    }
 }
 
 /// What runs can think with.
@@ -242,7 +254,8 @@ pub struct Models {
     pub effort: Option<String>,
 }
 
-/// A folder that runs worked in, where a new one can, or none.
+/// A folder that runs worked in or that is in a project, where a new one can
+/// work, or none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Folder {
     pub name: String,
@@ -277,6 +290,8 @@ pub struct NewRun {
     pub id: String,
     /// The [`Folder::path`]. None if it is to have no folder.
     pub folder: Option<String>,
+    /// The [`Project::id`] of what it is part of, if no folder says that.
+    pub project: Option<String>,
     pub copy: bool,
     pub model: String,
     pub effort: Option<String>,
@@ -340,7 +355,7 @@ pub struct Project {
     pub brief: String,
     pub decisions: Vec<Decision>,
     /// Files and pages worth knowing.
-    pub pins: Vec<String>,
+    pub pins: Vec<Pin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -350,7 +365,14 @@ pub struct Decision {
     pub run: Option<String>,
 }
 
-/// A task that a new run gets again and again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Pin {
+    pub to: String,
+    /// What the user calls it, if they named it.
+    pub name: Option<String>,
+}
+
+/// A task that a new run gets again and again, or the conversation of a project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Automation {
     pub id: String,
@@ -367,6 +389,8 @@ pub struct Automation {
     pub effort: Option<String>,
     /// None while it is paused.
     pub next_at: Option<i64>,
+    /// Whether it is passed over for now, as its project is archived.
+    pub rests: bool,
     /// Why the last run could not start.
     pub problem: Option<String>,
     /// The last runs, the newest first.

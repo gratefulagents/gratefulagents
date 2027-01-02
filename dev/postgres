@@ -38,7 +38,9 @@ def main(command):
             return 128 + interrupted
 
         ctl = ["pg_ctl", "-D", data, "-s", "-w"]
-        options = f"-c listen_addresses= -k {root} -c unix_socket_permissions=0700 -p 5432"
+        # Each test has servers of its own, which all keep some connections open.
+        options = (f"-c listen_addresses= -k {root} -c unix_socket_permissions=0700 -p 5432"
+                   " -c max_connections=300")
         try:
             start = subprocess.run(ctl + ["start", "-l", log, "-o", options],
                                    start_new_session=True)

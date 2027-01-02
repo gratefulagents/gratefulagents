@@ -303,6 +303,11 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, fixed: bool
 /// that is known.
 fn what_goes(run: &Listed, unsaved: Option<&anyhow::Result<Unsaved>>) -> String {
     let mut words = match run.id.place {
+        _ if run.coordinator => format!(
+            "The conversation of “{}” will be deleted for good. The project, its notes and its \
+             runs stay as they are.",
+            run.title
+        ),
         Place::Here if let Some(worktree) = &run.worktree => {
             // What matters most comes first, by itself.
             let found = match unsaved {
@@ -835,7 +840,8 @@ impl App {
         // What the user is told, and whether that is that work may be lost. If
         // not, it is looked at again, as the run can have gone on since.
         let told = Rc::new(RefCell::new((what_goes(listed, None), false)));
-        if listed.worktree.is_some() || (listed.id.place == Place::Here && listed.plain) {
+        let own = listed.id.place == Place::Here && listed.plain && !listed.coordinator;
+        if listed.worktree.is_some() || own {
             let (listed, told) = (listed.clone(), told.clone());
             let (service, id) = (self.runs.service().clone(), run.id.clone());
             let unsaved = tokio::spawn(async move { service.unsaved(&id).await });
@@ -1122,6 +1128,8 @@ mod tests {
             folder: Some("/code/web".into()),
             repository: None,
             coordinator: false,
+            project: None,
+            delegated: false,
             workspace: None,
             worktree: None,
             model: "gpt-test".into(),
@@ -1189,5 +1197,10 @@ mod tests {
         let cloud = what_goes(&run, None);
         assert!(cloud.contains("not pushed is lost"), "{cloud}");
         assert!(cloud.contains("still at work"), "{cloud}");
+
+        // A project goes on without its conversation.
+        (run.plain, run.coordinator) = (true, true);
+        let talk = what_goes(&run, None);
+        assert!(talk.contains("its notes and its runs stay"), "{talk}");
     }
 }

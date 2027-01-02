@@ -30,7 +30,7 @@ use crate::{
 };
 
 use crate::project;
-use crate::server::{NO_METHOD, NO_ROUTE};
+use crate::server::{NO_FORM, NO_METHOD, NO_ROUTE};
 use crate::work::{Asked, Did, NextAsked, WORK_TIME, Work, Worked};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,38 +142,78 @@ impl Client {
         deleted.await.map(|Empty {}| ())
     }
 
-    /// The Slack settings and the version to use for a check or change.
-    pub async fn slack(&self) -> Result<slack::Status> {
-        let url = self.http.url(routes::SLACK, None);
+    /// The Slack settings and the version to use for a check or change: those
+    /// of the project's own Slack or, without one, of that for all other runs.
+    pub async fn slack(&self, project: Option<&str>) -> Result<slack::Status> {
         self.http
-            .send(Method::GET, url, None::<&Empty>, Repeat::Never)
+            .send(
+                Method::GET,
+                self.slack_url(project),
+                None::<&Empty>,
+                Repeat::Never,
+            )
             .await
     }
 
+    fn slack_url(&self, project: Option<&str>) -> Url {
+        match project {
+            Some(_) => self.http.url(routes::PROJECT_SLACK, project),
+            None => self.http.url(routes::SLACK, None),
+        }
+    }
+
     /// Check the tokens and owner without saving anything.
-    pub async fn check_slack(&self, probe: &slack::Probe) -> Result<slack::Check> {
-        let url = self.http.url(routes::SLACK_CHECK, None);
+    pub async fn check_slack(
+        &self,
+        project: Option<&str>,
+        probe: &slack::Probe,
+    ) -> Result<slack::Check> {
+        let route = match project {
+            Some(_) => routes::PROJECT_SLACK_CHECK,
+            None => routes::SLACK_CHECK,
+        };
+        let url = self.http.url(route, project);
         self.http
             .send(Method::POST, url, Some(probe), Repeat::Never)
             .await
     }
 
     /// If the reply is lost, ask [`Self::slack`] what was saved before trying again.
-    pub async fn save_slack(&self, update: &slack::Update) -> Result<slack::Status> {
+    pub async fn save_slack(
+        &self,
+        project: Option<&str>,
+        update: &slack::Update,
+    ) -> Result<slack::Status> {
         self.check_model(&update.config.model).await?;
-        let url = self.http.url(routes::SLACK, None);
+        let url = self.slack_url(project);
         self.http
             .send(Method::PUT, url, Some(update), Repeat::Never)
             .await
     }
 
     /// Forget only the version of the settings the user saw.
-    pub async fn delete_slack(&self, version: i64) -> Result<slack::Status> {
-        let mut url = self.http.url(routes::SLACK, None);
+    pub async fn delete_slack(&self, project: Option<&str>, version: i64) -> Result<slack::Status> {
+        let mut url = self.slack_url(project);
         url.query_pairs_mut()
             .append_pair("version", &version.to_string());
         self.http
             .send(Method::DELETE, url, None::<&Empty>, Repeat::Never)
+            .await
+    }
+
+    /// Every Slack that is set up, the one for all other runs first.
+    pub async fn slack_connections(&self) -> Result<Vec<slack::Connection>> {
+        let url = self.http.url(routes::SLACK_CONNECTIONS, None);
+        self.http
+            .send(Method::GET, url, None::<&Empty>, Repeat::Never)
+            .await
+    }
+
+    /// Use a Slack for something else. Returns its settings there.
+    pub async fn move_slack(&self, change: &slack::Move) -> Result<slack::Status> {
+        let url = self.http.url(routes::SLACK_CONNECTIONS, None);
+        self.http
+            .send(Method::POST, url, Some(change), Repeat::Never)
             .await
     }
 
@@ -373,7 +413,10 @@ impl Client {
     }
 
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
-        self.create(routes::RUNS, None, new).await
+        match &new.project {
+            Some(project) => self.create(routes::PROJECT_RUNS, Some(project), new).await,
+            None => self.create(routes::RUNS, None, new).await,
+        }
     }
 
     async fn create(&self, route: &str, project: Option<&str>, new: &NewRun) -> Result<Run> {
@@ -1387,7 +1430,8 @@ fn cause(error: &(dyn std::error::Error + 'static)) -> String {
 /// request got there first.
 fn refused(status: StatusCode, body: &[u8]) -> Failure {
     if let Ok(mut error) = serde_json::from_slice::<Error>(body) {
-        if [NO_ROUTE, NO_METHOD].contains(&&*error.message) {
+        // What this app sends is in the form that a server of its age expects.
+        if [NO_ROUTE, NO_METHOD].contains(&&*error.message) || error.message.starts_with(NO_FORM) {
             error.message = "The server is older than this app and cannot do this yet.".into();
         }
         return Failure::Answered(error);

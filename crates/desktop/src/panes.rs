@@ -468,6 +468,7 @@ impl App {
                 && self.unsent.said(&None).is_empty()
             {
                 self.place = Place::Here;
+                self.for_project = None;
                 self.set_folder(folder, cx);
             }
         }

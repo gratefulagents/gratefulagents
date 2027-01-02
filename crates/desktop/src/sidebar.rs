@@ -82,9 +82,9 @@ fn projects<'a>(runs: &'a [Listed], catalog: &'a Catalog) -> Vec<Project<'a>> {
                 place,
                 listing,
                 key: key.clone(),
-                name: listing.filter(|p| !p.name.is_empty()).map_or_else(
+                name: listing.map_or_else(
                     || source.rsplit('/').next().unwrap_or(&source).to_owned(),
-                    |p| p.name.clone(),
+                    Listing::title,
                 ),
                 source,
                 runs: vec![run],
@@ -104,16 +104,11 @@ fn projects<'a>(runs: &'a [Listed], catalog: &'a Catalog) -> Vec<Project<'a>> {
                 .first()
                 .map(|w| w.location.clone())
                 .unwrap_or_default();
-            let name = if saved.name.is_empty() {
-                source.rsplit('/').next().unwrap_or(&source).to_owned()
-            } else {
-                saved.name.clone()
-            };
             projects.push(Project {
                 place,
                 listing: Some(saved),
                 key: saved.id.clone(),
-                name,
+                name: saved.title(),
                 source,
                 runs: vec![],
             });
@@ -131,6 +126,12 @@ fn projects<'a>(runs: &'a [Listed], catalog: &'a Catalog) -> Vec<Project<'a>> {
         }
     }
     projects
+}
+
+/// Whether it is archived, and none of its runs work or need the user.
+fn put_away(project: &Project) -> bool {
+    let busy = |run: &&Listed| matches!(run.status, Status::Running | Status::Asking);
+    project.listing.is_some_and(|p| p.archived) && !project.runs.iter().any(busy)
 }
 
 /// How long ago `then` was, in a few letters. Both in milliseconds.
@@ -340,10 +341,17 @@ impl App {
         let shown = shown.filter(|_| self.page.is_none());
         let opened = self.open_project(cx);
         let now = now();
+        let (archived, projects): (Vec<_>, Vec<_>) = projects(&self.list, &self.projects)
+            .into_iter()
+            .partition(put_away);
+        let none = projects.is_empty();
+        let toggle = (!archived.is_empty()).then(|| self.render_archived(archived.len(), cx));
+        let archived = archived.into_iter().filter(|_| self.show_archived);
         // Whether runs are listed right over the next project.
         let mut under_runs = false;
-        let projects: Vec<Group> = projects(&self.list, &self.projects)
+        let projects: Vec<Group> = projects
             .into_iter()
+            .chain(archived)
             .map(|project| {
                 let key = SharedString::from(self.project_key(project.place, &project.key));
                 let folded = self.folded.contains(&key);
@@ -398,7 +406,6 @@ impl App {
                 }
             })
             .collect();
-        let none = projects.is_empty();
         let groups = [
             self.render_places(cx),
             self.render_projects_heading(none, cx),
@@ -411,7 +418,37 @@ impl App {
             .header(self.render_top(window, cx))
             .children(groups)
             .children(projects)
+            .children(toggle)
             .footer(self.render_account(cx))
+    }
+
+    fn render_archived(&self, count: usize, cx: &mut Context<Self>) -> Group {
+        let (app, shown) = (cx.entity().downgrade(), self.show_archived);
+        let label = match shown {
+            true => "Hide archived projects".into(),
+            false => format!("Archived projects ({count})"),
+        };
+        let heading = move |_: &mut Window, cx: &mut gpui_kit::App| {
+            let app = app.clone();
+            let toggle = Button::new("archived-projects")
+                .ghost()
+                .small()
+                .label(label.clone())
+                .text_color(cx.theme().muted_foreground)
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |this, cx| {
+                        this.show_archived = !shown;
+                        cx.notify();
+                    })
+                    .ok();
+                });
+            h_flex().child(toggle).into_any_element()
+        };
+        Group {
+            heading: Some(Rc::new(heading)),
+            menu: None,
+            over: px(12.),
+        }
     }
 
     fn render_listed(
@@ -926,7 +963,7 @@ mod tests {
     use runner_core::project::{Listing, Workspace};
     use service::Status;
 
-    use super::{Catalog, ago, projects};
+    use super::{Catalog, ago, projects, put_away};
     use crate::folders::NO_FOLDER;
     use crate::runs::{Listed, Place, RunId};
 
@@ -943,6 +980,8 @@ mod tests {
             folder: (place == Place::Here && source != NO_FOLDER).then_some(folder),
             repository: None,
             coordinator: false,
+            project: None,
+            delegated: false,
             workspace: None,
             worktree: None,
             model: String::new(),
@@ -1002,11 +1041,12 @@ mod tests {
                     id: "local".into(),
                     name: "Release".into(),
                     workspaces: vec![folder("/code/api"), folder("/code/web")],
+                    archived: false,
                 },
                 Listing {
                     id: "new".into(),
                     name: "Research".into(),
-                    workspaces: vec![],
+                    ..Listing::default()
                 },
             ],
         );
@@ -1019,6 +1059,7 @@ mod tests {
                     location: "https://example.org/code/web".into(),
                     branch: "main".into(),
                 }],
+                archived: false,
             }],
         );
         let mut cloud = run("3", Place::Cloud, "example.org/code/web · feature");
@@ -1041,6 +1082,39 @@ mod tests {
         catalog.clear_cloud();
         assert!(catalog.for_run(&runs[2]).is_none());
         assert_eq!(catalog.for_run(&runs[0]).unwrap().id, "local");
+    }
+
+    #[test]
+    fn a_run_without_a_folder_is_in_the_project_it_was_started_for() {
+        let mut catalog = Catalog::default();
+        let named = |id: &str, archived| Listing {
+            id: id.into(),
+            name: id.to_uppercase(),
+            archived,
+            ..Listing::default()
+        };
+        catalog.replace(Place::Here, vec![named("a", false), named("b", true)]);
+        let started = |id: &str, project: &str, status| Listed {
+            project: Some(project.into()),
+            status,
+            ..run(id, Place::Here, NO_FOLDER)
+        };
+        let mut runs = [
+            started("1", "a", Status::Done),
+            run("2", Place::Here, NO_FOLDER),
+            started("3", "b", Status::Done),
+        ];
+        let groups = projects(&runs, &catalog);
+        let seen: Vec<_> = groups
+            .iter()
+            .map(|one| (&*one.name, one.runs.len()))
+            .collect();
+        assert_eq!(seen, [("A", 1), ("No folder", 1), ("B", 1)]);
+        let away: Vec<_> = groups.iter().map(put_away).collect();
+        assert_eq!(away, [false, false, true]);
+        // What needs the user is never out of sight.
+        runs[2].status = Status::Asking;
+        assert!(!projects(&runs, &catalog).iter().any(put_away));
     }
 
     #[test]

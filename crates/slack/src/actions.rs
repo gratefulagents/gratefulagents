@@ -74,7 +74,9 @@ pub fn interactive(
                         }
                     } else if !repos.iter().any(|r| r == repo) {
                         return invalid(ack, "repo", "Choose an available repository.");
-                    } else if !valid_branch(branch) || sensitive(branch) {
+                    } else if !(branch.is_empty() && config.branch.is_empty())
+                        && (!valid_branch(branch) || sensitive(branch))
+                    {
                         return invalid(
                             ack,
                             "branch",
@@ -191,6 +193,19 @@ mod tests {
         );
         config.repos.push("team/api".into());
         assert_eq!(send(&config, &p), Interaction::Ignore);
+        p["view"]["state"]["values"]["repo"]["value"]["selected_option"]["value"] =
+            json!("team/api");
+        assert_eq!(send(&config, &p), Interaction::Ignore);
+        // Each repository of a project has a branch of its own.
+        config.branch.clear();
+        let job = json!({"type":"new", "value":"", "repo":"team/api", "branch":"", "task":"Clone the project"});
+        assert_eq!(
+            send(&config, &p),
+            Interaction::Job {
+                key: "view:V1".into(),
+                body: job
+            }
+        );
         config.repos.clear();
         p["view"]["state"]["values"]["repo"]["value"]["selected_option"]["value"] =
             json!("other/repo");

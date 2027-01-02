@@ -25,6 +25,8 @@ pub(crate) enum Signal {
     Live(Uuid),
     /// It has a runner to start or stop.
     Launch(Uuid),
+    /// A project's conversation has yet to hear how a run ended.
+    Report,
     /// The desktop changed or disconnected this installation's Slack app.
     Slack,
     /// Anything may have changed: nobody was listening for a while.
@@ -106,6 +108,7 @@ fn pass(server: &PgServer, payload: &str) {
         Some(("run", run)) => run.parse().map(Signal::Run),
         Some(("live", run)) => run.parse().map(Signal::Live),
         Some(("launch", run)) => run.parse().map(Signal::Launch),
+        Some(("report", _)) => Ok(Signal::Report),
         // A ping, which only shows the listener still hears.
         _ => return,
     };

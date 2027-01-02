@@ -74,7 +74,7 @@ async fn the_project_conversation_reads_reports_but_cannot_run_commands() -> any
     let (status, listed) = result(&events, "list");
     assert_eq!(status, ToolStatus::Ok, "{listed}");
     assert!(listed.contains(&done.id) && listed.contains(&waiting.id));
-    assert!(listed.contains("needs your answer"));
+    assert!(listed.contains("needs the user’s answer"));
     assert!(!listed.contains(&outside.id) && !listed.contains(&run.id));
     assert!(
         result(&events, "read")
@@ -86,7 +86,7 @@ async fn the_project_conversation_reads_reports_but_cannot_run_commands() -> any
     let requests = fixture.brain.asked(&Who::Agent);
     let tools = requests.last().unwrap().tools();
     assert!(tools.contains(&"message_run") && tools.contains(&"stop_run"));
-    assert!(!tools.contains(&"shell") && !tools.contains(&"change_setup"));
+    assert!(!tools.contains(&"shell") && !tools.contains(&"apply_patch"));
     assert!(fixture.brain.asked(&Who::Reviewer).is_empty());
     Ok(())
 }
@@ -148,7 +148,7 @@ async fn only_the_project_conversation_looks_back_in_every_folder() -> anyhow::R
     finished(app, &near).await;
 
     let lead = app
-        .create_project_coordinator(&id, web, "gpt-test", "Collect reports")
+        .create_project_coordinator(&id, "gpt-test", "Collect reports")
         .await?;
     let updates = finished(app, &lead).await;
     let events = saved(&updates);

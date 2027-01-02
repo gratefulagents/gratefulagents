@@ -25,7 +25,7 @@ use common::{Ask, Brain, Who, call, hands, reply, runs, says, sign_in, types};
 use reqwest::{Client, Method, Response, StatusCode};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
-use runner_core::project::Notes;
+use runner_core::project::{Notes, Organize, Workspace};
 use runner_core::setup::Defaults;
 use serde_json::{Value, json};
 use service::Service;
@@ -44,7 +44,7 @@ const NAME: &str = "my-mac.example.ts.net";
 
 /// How many Macs there are at once. Each has dozens of files open, and macOS
 /// lets a process have 256.
-static TURNS: Semaphore = Semaphore::const_new(8);
+static TURNS: Semaphore = Semaphore::const_new(6);
 
 /// Notes what it is asked, and says what is in the file beside it.
 const TAILSCALE: &str = r#"#!/bin/sh
@@ -697,6 +697,77 @@ async fn a_phone_sees_projects_and_has_automations_run_or_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_works_on_a_project_without_folders() {
+    let mac = Mac::new(|_| says("Done."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let create = Organize::Create {
+        name: "Trip".into(),
+        workspace: None,
+    };
+    let trip = app.organize_project(&create).await.unwrap().id.unwrap();
+    let id = || Uuid::now_v7().to_string();
+    let start = async |project: &str| {
+        let new = json!({"id": id(), "folder": null, "project": project, "copy": false,
+                         "model": "gpt-test", "effort": null, "text": "Find a hotel"});
+        let started = phone.post("/remote/runs", new.clone()).await;
+        (started.status(), new["id"].clone())
+    };
+    let mut list = phone.follow("/remote/runs").await;
+    assert_eq!(start(&id()).await.0, StatusCode::BAD_REQUEST);
+    let (status, hotel) = start(&trip).await;
+    assert_eq!(status, StatusCode::OK);
+    let done = |line: &Value| {
+        let run = &line["runs"][0];
+        (run["status"] == "done").then(|| run.clone())
+    };
+    let run = list.until(done).await;
+    assert_eq!((&run["id"], &run["project"]), (&hotel, &json!("Trip")));
+    let projects = async || read(phone.get("/remote/projects").await).await["projects"].clone();
+    let project = &projects().await[0];
+    assert_eq!(
+        (&project["name"], &project["folders"], &project["runs"]),
+        (&json!("Trip"), &json!([]), &json!([hotel]))
+    );
+
+    // What an automation writes to the conversation can be the first of it.
+    let spec = Spec {
+        name: "Morning check-in".into(),
+        prompt: "What is left to book?".into(),
+        model: "gpt-test".into(),
+        effort: None,
+        target: Target::Project {
+            project: trip.clone(),
+        },
+        cron: "0 9 * * *".into(),
+        timezone: "UTC".into(),
+    };
+    app.change_automation(Change::create(spec)).await.unwrap();
+    let listed = async || {
+        let all = read(phone.get("/remote/automations").await).await;
+        all["automations"][0].clone()
+    };
+    let first = listed().await;
+    assert_eq!(first["folder"], "The conversation of Trip");
+    assert_eq!(first["rests"], false);
+    let path = format!("/remote/automations/{}", first["id"].as_str().unwrap());
+    let run = json!({"version": first["version"], "what": {"run": id()}});
+    assert_eq!(phone.post(&path, run).await.status(), StatusCode::OK);
+    let lead = &listed().await["recent"][0]["run"];
+    let project = &projects().await[0];
+    assert_eq!(&project["coordinator"], lead);
+    assert_eq!(project["runs"], json!([hotel]), "it is beside the others");
+
+    let archive = Organize::Archive {
+        id: trip,
+        archived: true,
+    };
+    app.organize_project(&archive).await.unwrap();
+    assert_eq!(projects().await, json!([]));
+    assert_eq!(listed().await["rests"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_phone_reads_commits_and_pushes_what_a_run_changed() {
     let mac = Mac::new(|ask| match ask.results {
@@ -1053,6 +1124,50 @@ async fn a_phone_starts_runs_where_others_worked_before() {
     let (_, why) = start(&new(false)).await;
     let why = why["message"].as_str().unwrap();
     assert!(why.ends_with("web is not a folder"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_starts_the_first_run_in_a_folder_of_a_project() {
+    let mac = Mac::new(|_| says("Done."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let folders = async || {
+        let folders = read(phone.get("/remote/folders").await).await["folders"].clone();
+        let paths = folders.as_array().unwrap().iter();
+        let paths = paths.map(|folder| folder["path"].as_str().map(str::to_owned));
+        paths.collect::<Vec<_>>()
+    };
+    let start = async || {
+        let new = json!({"id": Uuid::now_v7().to_string(), "folder": mac.web, "copy": false,
+                         "model": "gpt-test", "effort": null, "text": "Look around"});
+        phone.post("/remote/runs", new).await.status()
+    };
+    let web = Some(mac.web.to_str().unwrap().to_owned());
+    assert_eq!(folders().await, [None]);
+    assert_eq!(start().await, StatusCode::FORBIDDEN);
+
+    let create = Organize::Create {
+        name: "Website".into(),
+        workspace: Some(Workspace {
+            location: web.clone().unwrap(),
+            branch: String::new(),
+        }),
+    };
+    let id = app.organize_project(&create).await.unwrap().id.unwrap();
+    assert_eq!(folders().await, [None, web.clone()]);
+    let archive = async |archived: bool| {
+        let id = id.clone();
+        let change = Organize::Archive { id, archived };
+        app.organize_project(&change).await.unwrap();
+    };
+    archive(true).await;
+    assert_eq!(folders().await, [None]);
+    assert_eq!(start().await, StatusCode::FORBIDDEN);
+    archive(false).await;
+    assert_eq!(start().await, StatusCode::OK);
+    assert_eq!(folders().await, [web, None], "it is once in the list");
+    let projects = read(phone.get("/remote/projects").await).await;
+    assert_eq!(projects["projects"][0]["runs"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

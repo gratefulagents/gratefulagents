@@ -13,15 +13,26 @@
 mod projects;
 pub use projects::{
     a_coordinator_cannot_start_or_resume_a_fifth_worker,
-    a_coordinator_directs_only_other_runs_in_its_project,
+    a_coordinator_changes_the_notes_only_as_the_user_saw_them,
+    a_coordinator_chooses_how_a_run_starts, a_coordinator_directs_only_other_runs_in_its_project,
+    a_coordinator_hears_how_the_work_it_gave_ended,
+    a_coordinator_schedules_only_messages_to_itself,
     a_coordinator_works_across_the_repositories_of_its_project,
+    a_message_the_user_takes_back_leaves_a_run_to_its_coordinator,
     a_named_project_needs_no_run_and_has_several_repositories,
+    a_project_chooses_which_servers_its_runs_use,
     a_project_conversation_is_unique_and_stays_in_the_cloud,
     a_project_conversation_starts_only_in_the_project_shown,
     a_project_follows_the_repository_not_the_branch,
-    a_project_takes_only_plain_repository_addresses, a_repository_with_runs_stays_in_its_project,
+    a_project_is_archived_with_all_it_has_or_deleted_without_runs,
+    a_project_takes_only_plain_repository_addresses,
+    a_project_without_repositories_has_a_conversation_and_runs,
+    a_repository_with_runs_stays_in_its_project,
     a_run_never_looks_back_in_the_project_conversation,
     a_run_remembers_only_the_exact_decision_allowed_once,
+    a_run_starts_only_where_the_user_saw_it_would, a_worker_whose_pod_goes_away_is_reported_too,
+    an_automation_starts_runs_without_a_repository_in_a_project,
+    an_automation_writes_to_the_conversation_of_its_project,
 };
 
 use std::time::Duration;
@@ -148,6 +159,18 @@ macro_rules! contract_tests {
             a_project_conversation_starts_only_in_the_project_shown,
             a_coordinator_works_across_the_repositories_of_its_project,
             a_run_never_looks_back_in_the_project_conversation,
+            a_coordinator_hears_how_the_work_it_gave_ended,
+            a_worker_whose_pod_goes_away_is_reported_too,
+            a_message_the_user_takes_back_leaves_a_run_to_its_coordinator,
+            a_run_starts_only_where_the_user_saw_it_would,
+            a_coordinator_chooses_how_a_run_starts,
+            a_coordinator_changes_the_notes_only_as_the_user_saw_them,
+            a_project_without_repositories_has_a_conversation_and_runs,
+            a_project_is_archived_with_all_it_has_or_deleted_without_runs,
+            an_automation_writes_to_the_conversation_of_its_project,
+            an_automation_starts_runs_without_a_repository_in_a_project,
+            a_coordinator_schedules_only_messages_to_itself,
+            a_project_chooses_which_servers_its_runs_use,
             a_run_moves_between_the_mac_and_the_cloud,
             work_on_the_files_goes_to_the_runner_and_back,
         );
@@ -248,6 +271,7 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     assert_eq!(code(elsewhere.load().await), Code::Forbidden);
     let action = runner_core::project::Action::Remember {
         text: "Not mine".into(),
+        replaces: None,
     };
     for forbidden in [&app_as_pod, &elsewhere] {
         assert_eq!(
@@ -744,6 +768,7 @@ pub async fn subagents_work_beside_the_agent(subject: &impl Subject) {
     let reported = Event::Reported {
         call_id: "h1".into(),
         text: "It is done.".into(),
+        run: None,
     };
     Store::append(&one, &[reported], &[]).await.unwrap();
     told.abort();
@@ -1769,11 +1794,22 @@ pub async fn slack_requires_the_app_and_never_echoes_bad_input(subject: &impl Su
     let tokens = json!({"app": SECRET, "bot": SECRET, "user": SECRET, "remove_user": SECRET});
     let probe = json!({"version": 1, "owner": "U1", "tokens": tokens});
     let update = json!({"version": 1, "config": slack::Config::default(), "tokens": tokens});
+    let change = json!({"version": SECRET, "from": SECRET, "to": SECRET});
+    let of_project = |route: &str| route.replace("{project}", SECRET);
     for (method, path, body) in [
         (M::GET, routes::SLACK, None),
-        (M::POST, routes::SLACK_CHECK, Some(probe)),
-        (M::PUT, routes::SLACK, Some(update)),
+        (M::POST, routes::SLACK_CHECK, Some(probe.clone())),
+        (M::PUT, routes::SLACK, Some(update.clone())),
         (M::DELETE, routes::SLACK, None), // Missing version.
+        (M::GET, routes::SLACK_CONNECTIONS, None),
+        (M::POST, routes::SLACK_CONNECTIONS, Some(change)),
+        (
+            M::POST,
+            &of_project(routes::PROJECT_SLACK_CHECK),
+            Some(probe),
+        ),
+        (M::PUT, &of_project(routes::PROJECT_SLACK), Some(update)),
+        (M::DELETE, &of_project(routes::PROJECT_SLACK), None),
     ] {
         // Check the caller before reading even a malformed request.
         for (token, expected) in [(None, 401), (Some(pod.as_str()), 403)] {
@@ -1789,6 +1825,10 @@ pub async fn slack_requires_the_app_and_never_echoes_bad_input(subject: &impl Su
             assert_eq!(error.code, Code::BadRequest);
         }
     }
+    // A project it can't read must not pass for none, which has one too.
+    let unread = routes::PROJECT_SLACK.replace("{project}", "%FF");
+    let (status, _) = raw(subject, M::GET, &unread, Some(&install), None).await;
+    assert_eq!(status, 400);
 }
 
 pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {
@@ -2494,7 +2534,7 @@ pub async fn a_run_schedules_only_the_approved_cloud_automation_once(subject: &i
     let SetupChange::CreateAutomation(schedule) = &change else {
         unreachable!()
     };
-    let spec = Spec::in_cloud(schedule, &run).unwrap();
+    let spec = Spec::in_cloud(schedule, &run, None).unwrap();
     let (scope, reason) = spec.preview(Place::Cloud).unwrap();
     let question = Event::Asked {
         call_id: call.id.clone(),
@@ -2596,22 +2636,35 @@ pub async fn a_pods_call_to_a_web_server_is_signed_in_on_the_way(subject: &impl 
     setup.servers.insert("off".into(), off);
     let moved = runner_core::mcp::Server::url(format!("{web}/moved"));
     setup.servers.insert("moved".into(), moved);
+    // Another account there, which has a sign-in of its own.
+    let work = runner_core::mcp::Server::url(format!("{web}/mcp#work"));
+    setup.servers.insert("work".into(), work);
     let values = [("NOTES_KEY".to_owned(), NOTES_KEY.to_owned())].into();
     app.push_setup(&PushSetup { setup, values }).await.unwrap();
     let received = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let sign_in = json!({"client_id": "c", "token_received_at": received,
-        "token_response": {"access_token": "cloud-token", "token_type": "bearer", "expires_in": 3600}});
-    let sign_in = PushSignIn {
-        url: format!("{web}/mcp"),
-        sign_in: sign_in.to_string(),
+    let sign_in = |account: &str, token: &str| {
+        let sign_in = json!({"client_id": "c", "token_received_at": received,
+            "token_response": {"access_token": token, "token_type": "bearer", "expires_in": 3600}});
+        PushSignIn {
+            url: format!("{web}/mcp{account}"),
+            sign_in: sign_in.to_string(),
+        }
     };
-    app.push_sign_in(&sign_in).await.unwrap();
+    app.push_sign_in(&sign_in("", "cloud-token")).await.unwrap();
     let (_, first) = start(subject, "go").await;
     let pod = runner(subject, &first);
     let pod_token = subject.runner_token(&first);
+    let servers = || async { pod.load().await.unwrap().setup.unwrap().servers };
+    let work = servers().await.remove("work").unwrap();
+    assert_eq!(work.address, Some(format!("{web}/mcp")));
+    assert!(!work.signed_in, "the other account is no sign-in for it");
+    app.push_sign_in(&sign_in("#work", "work-token"))
+        .await
+        .unwrap();
+    assert!(servers().await["work"].signed_in);
 
     let call = |name: &str, token: &str| {
         let url = pod.mcp_url(name);
@@ -2654,6 +2707,11 @@ pub async fn a_pods_call_to_a_web_server_is_signed_in_on_the_way(subject: &impl 
         assert!(!body.contains(NOTES_KEY), "{body}");
     }
     assert_eq!(heard.lock().unwrap().len(), 1);
+    assert_eq!(call("work", &pod_token).await.0, 200);
+    assert_eq!(
+        heard.lock().unwrap().pop().unwrap(),
+        "POST /mcp x-api-key=- authorization=Bearer work-token mcp-session-id=s1"
+    );
 
     // A redirect is passed back without where it goes, and never followed.
     let url = pod.mcp_url("moved");

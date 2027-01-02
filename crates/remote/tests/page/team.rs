@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use api::Status;
 use api::automation::{Action, Occurrence};
-use remote::{Automation, Decision, Project, Run};
+use remote::{Automation, Decision, Pin, Project, Run};
 use runner_core::commands::STOPPED_BY_USER;
 use runner_core::event::{Call, Event, Outcome, Sender, ToolStatus};
 use runner_core::subagents::{Choice, TOOL};
@@ -227,6 +227,10 @@ fn projects() -> Vec<Project> {
         text: text.into(),
         run: run.map(str::to_owned),
     };
+    let pin = |to: &str, name: Option<&str>| Pin {
+        to: to.into(),
+        name: name.map(str::to_owned),
+    };
     vec![
         Project {
             id: "shop".into(),
@@ -246,13 +250,22 @@ fn projects() -> Vec<Project> {
                 decision("`Field` is the only place that draws an error.", Some(TEAM)),
                 decision("The country list stays a plain one until autumn.", None),
             ],
-            pins: own(&["docs/accessibility.md", "https://design.example.test/forms"]),
+            pins: vec![
+                pin("docs/accessibility.md", None),
+                pin("https://design.example.test/forms", Some("How forms look")),
+            ],
         },
         Project {
             id: "calculator".into(),
             name: "Calculator".into(),
             folders: own(&["~/code/calculator"]),
             runs: own(&["working", "failed", "old-6", "old-7"]),
+            ..Project::default()
+        },
+        Project {
+            id: "trip".into(),
+            name: "Autumn trip".into(),
+            brief: "Four days in October, by train.".into(),
             ..Project::default()
         },
     ]
@@ -270,6 +283,7 @@ fn automations() -> Vec<Automation> {
         model: "gpt-6.2-sol".into(),
         effort: Some("medium".into()),
         next_at: Some(now() + 15 * HOUR),
+        rests: false,
         problem: None,
         recent: Vec::new(),
     };

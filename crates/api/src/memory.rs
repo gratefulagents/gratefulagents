@@ -8,19 +8,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{
-    Answerer, Event, Live, Outcome, Place, asks, goes_on, image_ids, last_own, said, to_subagent,
-    unread,
+    Answerer, Event, Live, Outcome, Place, asks, goes_on, image_ids, is_report, last_own, said,
+    to_subagent, unread,
 };
 use runner_core::github::{self, GitHub};
+use runner_core::mcp::Allowed;
 use runner_core::model::ModelChoice;
 use runner_core::picture::{Picture, Pictures};
-use runner_core::project::{Action as ProjectAction, Listing, Organize, Project, Workspace};
+use runner_core::project::{
+    Action as ProjectAction, Listing, Organize, Project, Workspace, changes,
+};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use runner_core::{setup, subagents};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::automation::{self, Action, Automation, Occurrence};
+use crate::automation::{self, Action, Automation, Occurrence, Target};
 use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
     ANSWER_FIRST, AccessToken, Allowance, AnswerTo, Caller, Change, ChangeRun, Code, Ended,
@@ -54,7 +57,8 @@ struct Shared {
 struct State {
     login: ByProvider<Option<PushLogin>>,
     github: Option<GitHub>,
-    slack: slack::Status,
+    /// By project, with that of all other runs as none.
+    slack: BTreeMap<Option<String>, slack::Status>,
     limits: ByProvider<Option<Allowance>>,
     models: ByProvider<Vec<ModelChoice>>,
     runs: HashMap<String, Entry>,
@@ -63,6 +67,8 @@ struct State {
     /// By id, so the oldest first.
     projects: BTreeMap<String, Project>,
     automations: BTreeMap<String, Automation>,
+    /// The id each automation was last run with by the user.
+    asked: HashMap<String, String>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
     kept: Kept,
@@ -253,6 +259,8 @@ impl State {
             id: new.id.clone(),
             title: name.unwrap_or_else(|| title(&prompt.title())),
             coordinator: false,
+            project: new.project,
+            delegated: false,
             repo: new.repo,
             branch: new.branch,
             model: new.model,
@@ -291,10 +299,27 @@ impl State {
         self.runs.get_mut(run).ok_or_else(|| Error::not_found(run))
     }
 
-    fn project(&self, run: &str) -> Result<Project> {
-        let entry = self.runs.get(run).ok_or_else(|| Error::not_found(run))?;
-        project::key(&entry.run.repo)?;
-        Ok(self.owner(&entry.run.repo).cloned().unwrap_or_default())
+    /// The project `run` is in. That of a repository is empty until it is
+    /// saved.
+    fn project(&self, run: &Run) -> Result<Project> {
+        if run.project.is_none() {
+            project::key(&run.repo)?;
+        }
+        Ok(self.of(run).cloned().unwrap_or_default())
+    }
+
+    /// The saved project `run` is in.
+    fn of(&self, run: &Run) -> Option<&Project> {
+        match &run.project {
+            Some(id) => self.projects.get(id),
+            None => self.owner(&run.repo),
+        }
+    }
+
+    /// Which of the user's servers `run` may use: those that its project does.
+    fn allowed(&self, run: &Run) -> Allowed {
+        let project = self.of(run);
+        project.map(|one| one.servers.clone()).unwrap_or_default()
     }
 
     /// The project that the repository is in.
@@ -321,14 +346,13 @@ impl State {
         run: &Run,
         change: impl FnOnce(&mut Project) -> Result<()>,
     ) -> Result<Project> {
-        project::key(&run.repo)?;
-        let mut project = self.owner(&run.repo).cloned().unwrap_or_else(|| Project {
-            workspaces: vec![Workspace {
+        let mut project = self.project(run)?;
+        if project.id.is_none() {
+            project.workspaces.push(Workspace {
                 location: run.repo.clone(),
                 branch: run.branch.clone(),
-            }],
-            ..Project::default()
-        });
+            });
+        }
         change(&mut project)?;
         Ok(self.keep_project(project))
     }
@@ -340,8 +364,67 @@ impl State {
         project
     }
 
-    fn organize(&mut self, change: Organize) -> Result<Project> {
-        match project::organized(change)? {
+    fn organize(&mut self, change: Organize) -> Result<(Project, Option<Launch>)> {
+        let change = project::organized(change)?;
+        let before = match &change {
+            Organize::Create { .. } => None,
+            Organize::Delete { id } => return self.delete_project(&id.clone()),
+            Organize::Rename { id, .. }
+            | Organize::Attach { id, .. }
+            | Organize::Detach { id, .. }
+            | Organize::Archive { id, .. }
+            | Organize::Servers { id, .. } => Some(project::conversation(self.by_id(id)?)),
+        };
+        let project = self.change_project(change)?;
+        // The conversation goes by the project's name, unless the user gave it
+        // one of its own.
+        if let Some(entry) = project
+            .coordinator
+            .as_ref()
+            .and_then(|id| self.runs.get_mut(id))
+            && before.as_ref() == Some(&entry.run.title)
+        {
+            entry.run.title = project::conversation(&project);
+        }
+        Ok((project, None))
+    }
+
+    fn delete_project(&mut self, id: &str) -> Result<(Project, Option<Launch>)> {
+        let project = self.by_id(id)?.clone();
+        let mut runs = self.runs.values().map(|entry| &entry.run);
+        if runs.any(|run| !run.coordinator && project::belongs(&project, run)) {
+            return Err(project::has_runs());
+        }
+        if self.slack_status(Some(id))?.config.is_some() {
+            return Err(project::has_slack());
+        }
+        let conversation = project.coordinator.as_ref();
+        let launch = conversation.and_then(|run| self.forget(run));
+        self.automations
+            .retain(|_, saved| saved.spec.target.project() != Some(id));
+        self.slack.remove(&Some(id.to_owned()));
+        self.projects.remove(id);
+        Ok((project, launch))
+    }
+
+    /// Delete the run and all it saved.
+    fn forget(&mut self, run: &str) -> Option<Launch> {
+        let entry = self.runs.remove(run)?;
+        self.retired.insert(run.to_owned());
+        for project in self.projects.values_mut() {
+            project.coordinator.take_if(|id| id == run);
+        }
+        for saved in self.automations.values_mut() {
+            saved.recent.retain(|item| item.run != run);
+        }
+        Some(Launch::Delete(Runner {
+            run: run.into(),
+            attempt: entry.attempt,
+        }))
+    }
+
+    fn change_project(&mut self, change: Organize) -> Result<Project> {
+        match change {
             Organize::Create { name, workspace } => {
                 if workspace
                     .as_ref()
@@ -375,7 +458,8 @@ impl State {
                     return Err(project::not_member());
                 }
                 let key = repository(&workspace.location);
-                let mut runs = self.runs.values();
+                // The conversation is the project's, wherever it began.
+                let mut runs = self.runs.values().filter(|entry| !entry.run.coordinator);
                 if runs.any(|entry| repository(&entry.run.repo) == key) {
                     return Err(project::in_use());
                 }
@@ -385,42 +469,119 @@ impl State {
                     .retain(|w| repository(&w.location) != key);
                 Ok(project.clone())
             }
+            Organize::Archive { id, archived } => {
+                let project = self.by_id(&id)?;
+                project.archived = archived;
+                Ok(project.clone())
+            }
+            Organize::Servers { id, servers, was } => {
+                let project = self.by_id(&id)?;
+                if project.servers != was {
+                    return Err(project::other_servers());
+                }
+                project.servers = servers;
+                Ok(project.clone())
+            }
+            Organize::Delete { .. } => unreachable!("done by itself"),
         }
     }
 
-    /// Start the conversation of the project that the repository is in,
-    /// which has to be `expected` if that is given.
+    /// Start the conversation of the project `expected` or, without one, that
+    /// of the repository's.
     fn coordinate(&mut self, new: NewRun, expected: Option<&str>) -> Result<(Run, Option<Launch>)> {
-        project::key(&new.repo)?;
-        if let Some(expected) = expected {
-            self.by_id(expected)?;
-            if !self.owns(expected, &new.repo) {
-                return Err(project::not_member());
+        let mut project = match expected {
+            Some(id) => {
+                let project = self.by_id(id)?.clone();
+                if !new.repo.is_empty() && !self.owns(id, &new.repo) {
+                    return Err(project::not_member());
+                }
+                project
             }
-        }
-        if let Some(id) = self.owner(&new.repo).and_then(|p| p.coordinator.as_ref()) {
+            None => {
+                project::key(&new.repo)?;
+                let unsaved = || Project {
+                    id: Some(uuid::Uuid::now_v7().to_string()),
+                    workspaces: vec![Workspace {
+                        location: new.repo.clone(),
+                        branch: new.branch.clone(),
+                    }],
+                    ..Project::default()
+                };
+                self.owner(&new.repo).cloned().unwrap_or_else(unsaved)
+            }
+        };
+        if let Some(id) = &project.coordinator {
             if id != &new.id {
                 return Err(project::exists());
             }
             return Ok((self.runs[id].run(), None));
         }
-        let entry = self.create(new, Some(project::TITLE.into()))?;
+        let entry = self.create(new, Some(project::conversation(&project)))?;
         entry.run.coordinator = true;
+        entry.run.project = project.id.clone();
         let launch = entry.relaunch(false);
         let run = entry.run();
-        self.edit_project(&run, |project| {
-            project.coordinator = Some(run.id.clone());
-            Ok(())
-        })?;
+        project.coordinator = Some(run.id.clone());
+        self.keep_project(project);
         Ok((run, launch))
     }
 
-    fn room(&self, project: &str) -> Result<()> {
-        let active = self
-            .runs
-            .values()
-            .filter(|entry| entry.worker && entry.active() && self.owns(project, &entry.run.repo));
+    /// Say what `new` is to start with in the conversation of `project`, which
+    /// is that run if it has none yet.
+    fn say(&mut self, project: &str, new: NewRun) -> Result<(String, Option<Launch>)> {
+        let Some(lead) = self.by_id(project)?.coordinator.clone() else {
+            let (run, launch) = self.coordinate(new, Some(project))?;
+            return Ok((run.id, launch));
+        };
+        let entry = self.entry(&lead)?;
+        if matches!(entry.run.status, Status::Running | Status::Asking) {
+            return Err(automation::busy());
+        }
+        let launch = entry.send(new.message())?;
+        Ok((lead, launch))
+    }
+
+    /// The user had the automation start `run`, or write to it. Of those that
+    /// write, only the last time is kept.
+    fn occurred(&mut self, automation: &str, run: &str) {
+        let Some(saved) = self.automations.get_mut(automation) else {
+            return;
+        };
+        saved.recent.retain(|item| item.run != run);
+        let occurred = Occurrence {
+            run: run.into(),
+            at: now(),
+            manual: true,
+        };
+        saved.recent.insert(0, occurred);
+    }
+
+    fn room(&self, project: &Project) -> Result<()> {
+        let active = self.runs.values().filter(|entry| {
+            entry.worker && entry.active() && project::belongs(project, &entry.run)
+        });
         project::room(active.count())
+    }
+
+    /// Tell the conversation that gave `run` work how that ended, if it did
+    /// since it was `before`.
+    fn report(&mut self, run: &str, before: Status) -> Option<Launch> {
+        let entry = self.runs.get(run)?;
+        // It can have ended before it read what it was asked.
+        let events = [&entry.events[..], &entry.inputs].concat();
+        if entry.run.status == before || !project::told(&entry.run, &events) {
+            return None;
+        }
+        let lead = self.of(&entry.run)?.coordinator.clone()?;
+        let heard = &self.runs.get(&lead)?.events;
+        let (report, wakes) = project::report(&entry.run, &events, heard);
+        let lead = self.runs.get_mut(&lead)?;
+        lead.inputs.retain(|input| !project::reports_on(input, run));
+        lead.inputs.push(report);
+        match wakes && lead.run.status == Status::Done {
+            true => lead.resume(false),
+            false => None,
+        }
     }
 
     fn act(&mut self, runner: &Runner, call: project::Call) -> Result<(String, Option<Launch>)> {
@@ -437,50 +598,61 @@ impl State {
             own.model = model.clone();
             own.effort = effort.clone();
         }
-        project::key(&own.repo).map_err(|_| project::unavailable())?;
-        call.check(&entry.events, own.coordinator)?;
-        if let Some(reply) = entry.project_calls.get(&call.call_id) {
+        let project = self.project(&own).map_err(|_| project::unavailable())?;
+        let done = entry.project_calls.get(&call.call_id);
+        if done.is_none() || !changes(&entry.events, &call.call_id, &call.action) {
+            call.check(&entry.events, own.coordinator, &project)?;
+        }
+        if let Some(reply) = done {
             return Ok((reply.clone(), None));
         }
-        let now = self.owner(&own.repo).cloned().unwrap_or_default();
-        let id = now.id.clone().unwrap_or_default();
+        let images = project::passed_on(&call.action, &entry.events).into_iter();
+        let images = images.map(|image| entry.images.get(&image.id).cloned());
+        let images = project::pictures(images.collect())?;
         let (reply, launch) = match &call.action {
-            ProjectAction::Remember { text } => {
-                self.edit_project(&own, |project| project::remember(project, text, &own.id))?;
-                ("Saved the decision.".to_owned(), None)
+            ProjectAction::Remember { .. }
+            | ProjectAction::Forget { .. }
+            | ProjectAction::Brief { .. } => {
+                self.edit_project(&own, |project| {
+                    project::change(project, &call.action, &own.id, now())
+                })?;
+                (call.action.reply("", ""), None)
             }
-            ProjectAction::Start { prompt, workspace } => {
-                self.room(&id)?;
-                let new = project::worker(&own, &now, workspace.as_deref(), prompt)?;
+            ProjectAction::Start(start) => {
+                self.room(&project)?;
+                let mut new = project::worker(&own, &project, start)?;
+                new.images = images;
                 let task = new.message().delegated();
-                let worker = self.create(new, None)?;
+                let name = start.title.as_deref().map(title);
+                let worker = self.create(new, name)?;
                 worker.inputs = vec![task];
                 worker.worker = true;
-                (
-                    format!("Started run {}.", worker.run.id),
-                    worker.relaunch(false),
-                )
+                worker.run.delegated = true;
+                let reply = call.action.reply(&worker.run.id, &worker.run.title);
+                (reply, worker.relaunch(false))
             }
             ProjectAction::Message { run, .. } | ProjectAction::Stop { run } => {
                 let target = self.runs.get(run).ok_or_else(project::unavailable)?;
-                let member = self.owns(&id, &target.run.repo);
+                let member = project::belongs(&project, &target.run);
                 project::target(&own, &target.run(), member)?;
-                if let ProjectAction::Message { prompt, .. } = &call.action {
-                    let resume = target.run.status != Status::Running;
-                    if resume && !(target.worker && target.active()) {
-                        self.room(&id)?;
+                let reply = call.action.reply(run, &target.run.title);
+                let resume = target.run.status != Status::Running;
+                let launch = match &call.action {
+                    ProjectAction::Message { prompt, .. } => {
+                        if resume && !(target.worker && target.active()) {
+                            self.room(&project)?;
+                        }
+                        let text = prompt.clone();
+                        let message = crate::checked(Message { text, images })?;
+                        let target = self.entry(run)?;
+                        let launch = target.leave(message.delegated())?;
+                        target.keep(message.images);
+                        target.worker |= resume;
+                        launch
                     }
-                    let target = self.entry(run)?;
-                    let message = crate::checked(prompt.as_str().into())?;
-                    let launch = target.leave(message.delegated())?;
-                    target.worker |= resume;
-                    (format!("Sent the message to run {run}."), launch)
-                } else {
-                    (
-                        format!("Asked run {run} to stop."),
-                        self.entry(run)?.cancel(),
-                    )
-                }
+                    _ => self.entry(run)?.cancel(),
+                };
+                (reply, launch)
             }
         };
         self.entry(&own.id)?
@@ -489,33 +661,57 @@ impl State {
         Ok((reply, launch))
     }
 
-    fn slack_version(&self, version: i64) -> Result<()> {
-        if self.slack.version != version {
+    /// The Slack of `project`, in which its repositories are those of it now.
+    fn slack_status(&self, project: Option<&str>) -> Result<slack::Status> {
+        let repos = match project {
+            Some(id) => {
+                let project = self.projects.get(id).ok_or_else(project::gone)?;
+                Some(slack::repositories(&project.workspaces))
+            }
+            None => None,
+        };
+        let status = self.slack.get(&project.map(str::to_owned)).cloned();
+        let mut status = status.unwrap_or_default();
+        if let (Some(config), Some(repos)) = (&mut status.config, repos) {
+            config.confine(repos.into_iter().map(|(repo, _)| repo).collect());
+        }
+        status.lists_people = true;
+        Ok(status)
+    }
+
+    /// As [`State::slack_status`], if it is still that `version`.
+    fn slack_of(&self, project: Option<&str>, version: i64) -> Result<slack::Status> {
+        let status = self.slack_status(project)?;
+        if status.version != version {
             return Err(Error::new(
                 Code::Conflict,
                 "The Slack settings have changed.",
             ));
         }
-        Ok(())
+        Ok(status)
     }
 
-    fn slack_status(&self) -> slack::Status {
-        slack::Status {
-            lists_people: true,
-            ..self.slack.clone()
-        }
+    fn keep_slack(&mut self, project: Option<&str>, mut status: slack::Status) -> slack::Status {
+        // No two sign-ins go by the same version.
+        let last = self.slack.values().map(|status| status.version).max();
+        status.version = last.unwrap_or(0) + 1;
+        status.lists_people = true;
+        self.slack
+            .insert(project.map(str::to_owned), status.clone());
+        status
     }
 
-    /// The stand-in knows just one workspace. The status alone tells us which
-    /// tokens can be left blank; we never keep the tokens themselves.
+    /// The stand-in knows just one workspace, and one app for each project in
+    /// it. The status alone tells us which tokens can be left blank; we never
+    /// keep the tokens themselves.
     fn check_slack(
         &self,
+        project: Option<&str>,
         version: i64,
         owner: &str,
         tokens: &slack::Tokens,
     ) -> Result<slack::Check> {
-        self.slack_version(version)?;
-        let saved = self.slack.connected;
+        let saved = self.slack_of(project, version)?.connected;
         let app = tokens.app == "xapp-fake" || (saved && tokens.app.is_empty());
         let bot = tokens.bot == "xoxb-fake" || (saved && tokens.bot.is_empty());
         let user = tokens.user.is_empty() || (!tokens.remove_user && tokens.user == "xoxp-fake");
@@ -605,8 +801,8 @@ impl Entry {
     /// The call the run asks the user about, if they neither answered nor
     /// wrote to the agent yet.
     fn asks(&self) -> Option<&str> {
-        let said = self.inputs.iter().any(|input| to_subagent(input).is_none());
-        asks(&self.events).filter(|_| !said)
+        let said = |input| to_subagent(input).is_none() && !is_report(input);
+        asks(&self.events).filter(|_| !self.inputs.iter().any(said))
     }
 
     /// The run as the app sees it. Its commands are gone with its runner.
@@ -641,6 +837,9 @@ impl Entry {
     fn leave(&mut self, event: Event) -> Result<Option<Launch>> {
         if moved_away(&self.events, Place::Cloud) {
             return Err(gone_from(Place::Cloud));
+        }
+        if let Event::User { delegated, .. } = &event {
+            self.run.delegated = *delegated;
         }
         self.inputs.push(event);
         self.changes += 1;
@@ -779,10 +978,9 @@ impl Entry {
         self.images.extend(images.into_iter().map(by_id));
     }
 
-    fn take_inputs(&mut self, only_for_subagents: bool) -> Vec<Event> {
+    fn take_inputs(&mut self, wanted: impl Fn(&Event) -> bool) -> Vec<Event> {
         let all = std::mem::take(&mut self.inputs).into_iter();
-        let (taken, rest): (Vec<Event>, Vec<Event>) =
-            all.partition(|input| !only_for_subagents || to_subagent(input).is_some());
+        let (taken, rest): (Vec<Event>, Vec<Event>) = all.partition(wanted);
         self.inputs = rest;
         self.events.extend(taken.iter().cloned());
         taken
@@ -813,7 +1011,9 @@ impl Entry {
 
     fn apply(&mut self, change: Change) -> Vec<Event> {
         match change {
-            Change::TakeInputs { only_for_subagents } => self.take_inputs(only_for_subagents),
+            Change::TakeInputs { only_for_subagents } => {
+                self.take_inputs(|input| !only_for_subagents || to_subagent(input).is_some())
+            }
             Change::Append { events, images } => {
                 self.keep(images);
                 for id in events.iter().filter_map(to_subagent) {
@@ -825,14 +1025,15 @@ impl Entry {
             }
             Change::Wait { question } => {
                 self.events.extend(question);
-                let more = self.take_inputs(false);
+                // How another run ended is no answer, and waits for that.
+                let more = self.take_inputs(|input| !is_report(input));
                 if more.is_empty() {
                     self.run.status = Status::Asking;
                 }
                 more
             }
             Change::Finish { outcome } => {
-                let more = self.take_inputs(false);
+                let more = self.take_inputs(|_| true);
                 if outcome == Outcome::Done && !more.is_empty() {
                     return more;
                 }
@@ -894,11 +1095,14 @@ impl Entry {
 
 impl Ended for Memory {
     async fn ended(&self, runner: &Runner, why: &str) -> Result<()> {
-        match self.change(&runner.run, |entry| Ok(((), entry.ended(runner, why)))) {
-            // Its run was deleted.
-            Err(error) if error.code == Code::NotFound => Ok(()),
-            ended => ended,
+        let mut state = self.shared.lock();
+        // Its run may be deleted.
+        if let Ok(entry) = state.entry(&runner.run) {
+            let before = entry.run.status;
+            let launch = entry.ended(runner, why);
+            self.changed(launch.or_else(|| state.report(&runner.run, before)));
         }
+        Ok(())
     }
 
     /// Nothing here runs out of room.
@@ -992,24 +1196,33 @@ impl Server for Memory {
         Ok(())
     }
 
-    async fn slack(&self) -> Result<slack::Status> {
-        Ok(self.shared.lock().slack_status())
+    async fn slack(&self, project: Option<&str>) -> Result<slack::Status> {
+        self.shared.lock().slack_status(project)
     }
 
-    async fn check_slack(&self, probe: slack::Probe) -> Result<slack::Check> {
+    async fn check_slack(
+        &self,
+        project: Option<&str>,
+        probe: slack::Probe,
+    ) -> Result<slack::Check> {
         self.shared
             .lock()
-            .check_slack(probe.version, &probe.owner, &probe.tokens)
+            .check_slack(project, probe.version, &probe.owner, &probe.tokens)
     }
 
-    async fn save_slack(&self, update: slack::Update) -> Result<slack::Status> {
+    async fn save_slack(
+        &self,
+        project: Option<&str>,
+        update: slack::Update,
+    ) -> Result<slack::Status> {
         let slack::Update {
             version,
             mut config,
             tokens,
         } = update;
         let mut state = self.shared.lock();
-        let check = state.check_slack(version, &config.owner, &tokens)?;
+        let check = state.check_slack(project, version, &config.owner, &tokens)?;
+        let before = state.slack_status(project)?;
         if check.owner.is_empty() {
             return Err(Error::new(
                 Code::BadRequest,
@@ -1039,14 +1252,11 @@ impl Server for Memory {
         let personal = tokens
             .personal
             .as_ref()
-            .map_or(state.slack.personal == Some(true), |token| {
-                !token.is_empty()
-            });
+            .map_or(before.personal == Some(true), |token| !token.is_empty());
         if personal || tokens.personal.is_some() {
             config.commanders.clear();
         }
-        state.slack = slack::Status {
-            version: version + 1,
+        let status = slack::Status {
             managed: false,
             connected: true,
             needs_tokens: false,
@@ -1058,24 +1268,51 @@ impl Server for Memory {
                 .collect(),
             config: Some(config),
             has_user_token: !tokens.remove_user
-                && (state.slack.has_user_token || !tokens.user.is_empty()),
+                && (before.has_user_token || !tokens.user.is_empty()),
             personal: Some(personal),
             workspace: check.workspace,
             app_id: check.app_id,
             bot_id: check.bot_id,
-            lists_people: true,
-        };
-        Ok(state.slack_status())
-    }
-
-    async fn delete_slack(&self, version: i64) -> Result<slack::Status> {
-        let mut state = self.shared.lock();
-        state.slack_version(version)?;
-        state.slack = slack::Status {
-            version: version + 1,
             ..slack::Status::default()
         };
-        Ok(state.slack_status())
+        state.keep_slack(project, status);
+        state.slack_status(project)
+    }
+
+    async fn delete_slack(&self, project: Option<&str>, version: i64) -> Result<slack::Status> {
+        let mut state = self.shared.lock();
+        state.slack_of(project, version)?;
+        Ok(state.keep_slack(project, slack::Status::default()))
+    }
+
+    async fn slack_connections(&self) -> Result<Vec<slack::Connection>> {
+        let state = self.shared.lock();
+        let set_up = state.slack.iter().filter(|(_, s)| s.config.is_some());
+        set_up
+            .map(|(project, _)| {
+                Ok(slack::Connection {
+                    project: project.clone(),
+                    status: state.slack_status(project.as_deref())?,
+                })
+            })
+            .collect()
+    }
+
+    async fn move_slack(&self, change: slack::Move) -> Result<slack::Status> {
+        let slack::Move { version, from, to } = change;
+        let (from, to) = (from.as_deref(), to.as_deref());
+        let mut state = self.shared.lock();
+        let mut status = state.slack_of(from, version)?;
+        let Some(config) = status.config.as_mut().filter(|_| from != to) else {
+            return Err(Error::new(Code::BadRequest, slack::NOT_MOVED));
+        };
+        config.conversation = false;
+        if state.slack_status(to)?.config.is_some() {
+            return Err(Error::new(Code::Conflict, slack::TAKEN));
+        }
+        state.keep_slack(from, slack::Status::default());
+        state.keep_slack(to, status);
+        state.slack_status(to)
     }
 
     async fn automations(&self) -> Result<Vec<Automation>> {
@@ -1090,11 +1327,12 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         let current = state.automations.get(&change.id);
         if let Action::Run { run } = &change.action {
-            let saved = change.current(current)?;
-            if saved
-                .recent
-                .iter()
-                .any(|item| item.run == *run && item.manual)
+            let saved = change.current(current)?.clone();
+            if state.asked.get(&saved.id) == Some(run)
+                || saved
+                    .recent
+                    .iter()
+                    .any(|item| item.run == *run && item.manual)
             {
                 return Ok(());
             }
@@ -1109,21 +1347,25 @@ impl Server for Memory {
             }
             let mut new = saved.spec.cloud_run()?;
             new.id = run.clone();
-            let name = saved.spec.name.clone();
-            let launch = state.create(new, Some(name))?.relaunch(false);
-            let recent = &mut state.automations.get_mut(&change.id).unwrap().recent;
-            recent.insert(
-                0,
-                Occurrence {
-                    run: run.clone(),
-                    at: now(),
-                    manual: true,
-                },
-            );
+            let (at, launch) = match &saved.spec.target {
+                Target::Project { project } => state.say(project, new)?,
+                _ => {
+                    let entry = state.create(new, Some(saved.spec.name))?;
+                    (run.clone(), entry.relaunch(false))
+                }
+            };
+            state.occurred(&saved.id, &at);
+            state.asked.insert(saved.id, run.clone());
             self.changed(launch);
             return Ok(());
         }
-        match change.apply(current, now())? {
+        let saved = change.apply(current, now())?;
+        if let Action::Save { spec } = &change.action
+            && let Some(project) = spec.target.project()
+        {
+            state.by_id(project)?;
+        }
+        match saved {
             Some(saved) => {
                 state.automations.insert(change.id, saved);
             }
@@ -1135,7 +1377,9 @@ impl Server for Memory {
     }
 
     async fn project(&self, run: &str) -> Result<Project> {
-        self.shared.lock().project(run)
+        let mut state = self.shared.lock();
+        let run = state.entry(run)?.run.clone();
+        state.project(&run)
     }
 
     async fn save_project(&self, run: &str, update: project::Update) -> Result<Project> {
@@ -1165,7 +1409,9 @@ impl Server for Memory {
     }
 
     async fn organize_project(&self, change: Organize) -> Result<Project> {
-        self.shared.lock().organize(change)
+        let (project, launch) = self.shared.lock().organize(change)?;
+        self.changed(launch);
+        Ok(project)
     }
 
     async fn create_coordinator(&self, new: NewRun) -> Result<Run> {
@@ -1192,10 +1438,15 @@ impl Server for Memory {
     async fn create_run(&self, new: NewRun) -> Result<Run> {
         let mut state = self.shared.lock();
         if let Some(entry) = state.runs.get(&new.id) {
-            if repository(&entry.run.repo) != repository(&new.repo) {
+            if repository(&entry.run.repo) != repository(&new.repo)
+                || entry.run.project != new.project
+            {
                 return Err(project::id_taken());
             }
             return Ok(entry.run.clone());
+        }
+        if let Some(project) = &new.project {
+            state.by_id(project)?;
         }
         let entry = state.create(new, None)?;
         self.changed(entry.relaunch(false));
@@ -1226,6 +1477,8 @@ impl Server for Memory {
             id: id.clone(),
             title: title(&moved.title),
             coordinator: false,
+            project: None,
+            delegated: false,
             repo: moved.repo,
             branch: moved.branch,
             model: moved.model,
@@ -1351,24 +1604,11 @@ impl Server for Memory {
     }
 
     async fn delete_run(&self, run: &str) -> Result<()> {
-        let mut state = self.shared.lock();
-        let Some(entry) = state.runs.remove(run) else {
+        let Some(deleted) = self.shared.lock().forget(run) else {
             return Ok(());
         };
-        state.retired.insert(run.to_owned());
-        for project in state.projects.values_mut() {
-            project.coordinator.take_if(|id| id == run);
-        }
-        for saved in state.automations.values_mut() {
-            saved.recent.retain(|item| item.run != run);
-        }
-        drop(state);
         self.work.forget(run);
-        self.shared.changes.send_replace(());
-        let _ = self.launches.send(Launch::Delete(Runner {
-            run: run.into(),
-            attempt: entry.attempt,
-        }));
+        self.changed(Some(deleted));
         Ok(())
     }
 
@@ -1410,6 +1650,13 @@ impl Server for Memory {
             let Event::User { text, images, .. } = entry.inputs.remove(found) else {
                 return Ok((None, None));
             };
+            // Who wrote last now is whom it works for.
+            let written = entry.events.iter().chain(&entry.inputs).rev();
+            let mut written = written.filter_map(|event| match event {
+                Event::User { delegated, .. } => Some(*delegated),
+                _ => None,
+            });
+            entry.run.delegated = written.next().unwrap_or_default();
             let its = images
                 .iter()
                 .filter_map(|image| entry.images.get(&image.id));
@@ -1500,16 +1747,15 @@ impl Server for Memory {
 
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut state = self.shared.lock();
-        let mut setup = state.kept.setup.is_some().then(|| state.kept.runner());
+        let setup = state.kept.setup.is_some().then(|| state.kept.runner());
         let run = state.entry(&runner.run)?.run.clone();
+        let setup = setup.map(|setup| setup.for_run(&run, &state.allowed(&run)));
         let repo = repository(&run.repo);
-        let (github, environment) = if run.coordinator {
-            setup = setup.map(RunnerSetup::instructions_only);
-            (None, None)
-        } else {
-            (state.github.clone(), state.environments.get(&repo).cloned())
+        let (github, environment) = match run.coordinator {
+            true => (None, None),
+            false => (state.github.clone(), state.environments.get(&repo).cloned()),
         };
-        let project = (!repo.is_empty()).then(|| state.owner(&repo).cloned().unwrap_or_default());
+        let project = state.project(&run).ok();
         let choices = project.as_ref().map(|p| project::choices(p, &run));
         let moved = state.packs.contains_key(&runner.run);
         let entry = state.entry(&runner.run)?;
@@ -1529,18 +1775,18 @@ impl Server for Memory {
             github,
             setup,
             environment,
+            project: project.as_ref().and_then(|p| p.id.clone()),
             project_notes: project.map(|p| p.notes),
             project_workspaces: choices.unwrap_or_default(),
             moved,
         })
     }
 
-    async fn for_look_back(&self, run: &str) -> Result<(Vec<Workspace>, Vec<Run>)> {
+    async fn for_look_back(&self, run: &str) -> Result<(Project, Vec<Run>)> {
         let mut state = self.shared.lock();
         let own = state.entry(run)?.run.clone();
-        let project = state.owner(&own.repo).filter(|_| own.coordinator);
-        let members = project.map(|p| p.workspaces.clone()).unwrap_or_default();
-        Ok((members, state.runs()))
+        let project = state.of(&own).cloned().unwrap_or_default();
+        Ok((project, state.runs()))
     }
 
     async fn leads(&self, runner: &Runner) -> Result<Run> {
@@ -1551,7 +1797,12 @@ impl Server for Memory {
     }
 
     async fn save(&self, runner: &Runner, save: Save) -> Result<Saved> {
-        self.change(&runner.run, |entry| Ok((entry.save(runner, save)?, None)))
+        let mut state = self.shared.lock();
+        let entry = state.entry(&runner.run)?;
+        let before = entry.run.status;
+        let saved = entry.save(runner, save)?;
+        self.changed(state.report(&runner.run, before));
+        Ok(saved)
     }
 
     async fn live(&self, runner: &Runner, LiveText { after, live }: LiveText) -> Result<()> {
@@ -1741,7 +1992,10 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
-        let (calls, automation) = approved(&entry.run, &entry.events, &change)?;
+        let (run, events) = (entry.run.clone(), entry.events.clone());
+        let project = state.of(&run).and_then(|project| project.id.clone());
+        let (calls, automation) = approved(&run, project.as_deref(), &events, &change)?;
+        let allowed = state.allowed(&run);
         let kept = &mut state.kept;
         let unmade = calls
             .into_iter()
@@ -1749,13 +2003,13 @@ impl Server for Memory {
             .find(|call| !kept.made.contains(call));
         // Made already, for each call that asked for it.
         let Some(call) = unmade else {
-            return Ok(kept.runner());
+            return Ok(kept.runner().for_run(&run, &allowed));
         };
         if let Some(automation) = automation {
             let saved = automation.apply(None, now())?.expect("a creation");
             kept.made.insert(call);
             state.automations.insert(saved.id.clone(), saved);
-            return Ok(state.kept.runner());
+            return Ok(state.kept.runner().for_run(&run, &allowed));
         }
         let mut setup = kept.setup.clone().unwrap_or_default();
         setup
@@ -1763,23 +2017,30 @@ impl Server for Memory {
             .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?;
         kept.setup = Some(setup);
         kept.last += 1;
+        kept.made.insert(call);
+        if let (Some(id), Some(name)) = (&project, change.wants()) {
+            state.by_id(id)?.servers.add(name);
+        }
+        let allowed = state.allowed(&run);
+        let kept = &mut state.kept;
         kept.changes.push(SetupChange {
             id: kept.last,
             change,
         });
-        kept.made.insert(call);
-        Ok(kept.runner())
+        Ok(kept.runner().for_run(&run, &allowed))
     }
 
     async fn relay(&self, runner: &Runner, name: &str) -> Result<Relay> {
         let (url, mut headers) = {
             let mut state = self.shared.lock();
-            state.entry(&runner.run)?.leads(runner)?;
+            let entry = state.entry(&runner.run)?;
+            entry.leads(runner)?;
+            let run = entry.run.clone();
+            let allowed = state.allowed(&run);
             let kept = &state.kept;
-            let server = kept
-                .setup
-                .as_ref()
-                .and_then(|setup| setup.servers.get(name));
+            let used = !run.coordinator && allowed.has(name);
+            let setup = kept.setup.as_ref().filter(|_| used);
+            let server = setup.and_then(|setup| setup.servers.get(name));
             let server = server
                 .filter(|server| !server.disabled && server.url.is_some())
                 .ok_or_else(|| Error::new(Code::BadRequest, no_server(name)))?;

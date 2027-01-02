@@ -73,6 +73,7 @@ impl Local {
         let thread = start.thread.to_owned();
         let ts = start.ts.map(str::to_owned);
         let background = start.message.background;
+        let project = self.project.as_ref().map(|own| own.id.clone());
         let create = move |service: Service, workspace: String, worktree: Option<Worktree>| async move {
             let mut tx = claim(&service.0.db, &key, id).await?;
             if let Some(question) = start.question {
@@ -95,6 +96,8 @@ impl Local {
                 effort: effort.as_deref(),
                 prompt: &prompt,
                 background,
+                // Its folder says so otherwise.
+                project: project.as_deref().filter(|_| worktree.is_none()),
             };
             let run = Db::create_in(&mut tx, new).await?;
             sqlx::query(
@@ -178,7 +181,8 @@ impl Local {
              WHERE installation=? AND run_id=? AND current_run=1
                AND channel=? AND thread=? AND requester=?
                AND EXISTS (SELECT 1 FROM runs WHERE id=slack_runs.run_id
-                           AND (worktree IS NOT NULL OR plain) AND status<>'moved')",
+                           AND (worktree IS NOT NULL OR plain OR coordinates IS NOT NULL)
+                           AND status<>'moved')",
         )
         .bind(ts)
         .bind(&self.key)
@@ -224,7 +228,8 @@ impl Local {
              JOIN runs r ON r.id=s.run_id
              WHERE s.installation=? AND s.run_id=? AND s.current_run=1
                AND s.channel=? AND s.thread=? AND s.requester=?
-               AND r.asks=? AND (r.worktree IS NOT NULL OR r.plain) AND r.status<>'moved'
+               AND r.asks=? AND (r.worktree IS NOT NULL OR r.plain OR r.coordinates IS NOT NULL)
+               AND r.status<>'moved'
                AND json_extract(e.body,'$.type') IS NOT 'subagent'
              ORDER BY e.seq DESC LIMIT 1",
         )
@@ -254,7 +259,7 @@ impl Local {
         Ok(true)
     }
 
-    fn notify(&self, id: &str, started: Option<Run>) {
+    pub(super) fn notify(&self, id: &str, started: Option<Run>) {
         match started {
             Some(run) => self.service.launch(&run, CancellationToken::new()),
             None => self.service.0.wrote(id),

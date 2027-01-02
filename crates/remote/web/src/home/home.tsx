@@ -2,11 +2,11 @@
 
 import { Clock, FolderGit2, Folder as FolderSign, Plus, Search, SlidersHorizontal } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { choose } from "../begin.ts";
+import { choose, wish } from "../begin.ts";
 import { Face } from "../crew.tsx";
 import { isWide } from "../device.ts";
-import { automations, folders, projects } from "../known.ts";
-import { fits, parted, runsOf, summed, used } from "../list.ts";
+import { automations, projects } from "../known.ts";
+import { fits, parted, runsOf, sorted, summed } from "../list.ts";
 import { leads, place } from "../route.ts";
 import { minute, owner, readAll, runs } from "../runs.ts";
 import { SettingsSheet } from "../settings.tsx";
@@ -30,7 +30,7 @@ type Finding = { words: string; folder: string | null };
 export function Home() {
   const all = useStore(runs);
   const { place: mac, user } = useStore(owner);
-  const some = used(useStore(projects).now?.projects ?? [], all);
+  const some = sorted(useStore(projects).now?.projects ?? [], all);
   const [chosen, setChosen] = useState<string | null>(null);
   const [finding, find] = useState<Finding | null>(null);
   const project = some.find(({ id }) => id === chosen) ?? null;
@@ -89,7 +89,7 @@ export function Home() {
             >
               {title}
             </b>
-            {all.size > 0 && (
+            {mine.length > 0 && (
               <Round aria-label="Search runs" onClick={() => find({ words: "", folder: null })}>
                 <Search />
               </Round>
@@ -109,7 +109,7 @@ export function Home() {
               <h1 ref={large} className="text-large font-bold tracking-tight wrap-anywhere">
                 {title}
               </h1>
-              {all.size > 0 && (
+              {mine.length > 0 && (
                 <p role="status" className="pt-1.5 text-soft">
                   {summed(mine)}
                 </p>
@@ -120,8 +120,8 @@ export function Home() {
           </>
         )}
         <List all={found} project={finding ? null : project} />
-        {!all.size && <None />}
-        {all.size > 0 && !found.length && (
+        {!mine.length && <None />}
+        {mine.length > 0 && !found.length && (
           <div className="grid justify-items-center gap-2 px-8 py-12 text-center text-quiet">
             <p>No run fits that.</p>
             <Button look="plain" className="text-ink" onClick={() => find(null)}>
@@ -243,7 +243,7 @@ const None = () => (
   </div>
 );
 
-/** Leads to a new run, in the folder of the `project` that is shown. */
+/** Leads to a new run, in the `project` that is shown. */
 function Begin({ project }: { project: Project | null }) {
   const { href, onClick } = leads("#/new", isInstead);
   const { run: open } = useStore(place);
@@ -253,9 +253,8 @@ function Begin({ project }: { project: Project | null }) {
         href={href}
         aria-current={open === "new" ? "page" : undefined}
         onClick={(event) => {
-          const known = folders.get().now?.folders ?? [];
-          const folder = project?.folders.find((one) => known.some(({ path }) => path === one)) ?? project?.folders[0];
-          if (folder) choose({ folder, copy: undefined });
+          // Without one, what was chosen before stays so.
+          if (project || wish.get().project) choose({ project: project?.id, folder: undefined, copy: undefined });
           onClick(event);
         }}
         className="flex h-13 items-center rounded-full bg-raised pr-1.5 pl-5 text-quiet no-underline shadow-float inset-ring inset-ring-ink/9 transition-[scale] duration-150 hover:bg-press press:scale-98"

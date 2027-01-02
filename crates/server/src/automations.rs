@@ -1,17 +1,19 @@
 //! The schedule's row serializes edits, manual starts and ticks on every copy.
-//! Starting a run only queues its launch. As with any run, the launcher and
-//! watchers hear about it once the whole change commits.
+//! It is locked before the conversation it may write to. Starting a run only
+//! queues its launch. As with any run, the launcher and watchers hear about it
+//! once the whole change commits. Those of an archived project rest until it is
+//! back.
 
 use std::time::Duration;
 
-use api::automation::{self, Action, Automation, Change, Occurrence, Spec};
-use api::{Code, Error, Result};
+use api::automation::{self, Action, Automation, Change, Occurrence, Spec, Target};
+use api::{Code, Error, NewRun, Result, Status, project, repository};
 use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::runs::Tx;
-use crate::{PgServer, db, plain, run_id, runs};
+use crate::runs::{Origin, Tx};
+use crate::{PgServer, db, plain, projects, run_id, runs};
 
 #[derive(sqlx::FromRow)]
 struct Saved {
@@ -53,8 +55,11 @@ impl Saved {
 
 pub(crate) async fn list(pool: &PgPool) -> Result<Vec<Automation>> {
     let rows = sqlx::query_as::<_, Saved>(
-        "SELECT a.*, ARRAY(SELECT (id, created_at, automation_manual) FROM runs \
-         WHERE automation_id = a.id ORDER BY created_at DESC, id DESC LIMIT 5) AS recent \
+        "SELECT a.*, ARRAY(SELECT (id, at, manual) FROM \
+         (SELECT id, created_at AS at, automation_manual AS manual FROM runs \
+         WHERE automation_id = a.id UNION ALL \
+         SELECT run_id, at, manual FROM automation_messages WHERE automation_id = a.id) AS begun \
+         ORDER BY at DESC, id DESC LIMIT 5) AS recent \
          FROM automations a ORDER BY a.id",
     )
     .fetch_all(pool)
@@ -91,7 +96,8 @@ pub(crate) async fn change_in(mut tx: Tx, change: Change) -> Result<()> {
         // A lost reply is not an overlap. Only a manual start of this very
         // automation can be a retry, not just any run with the requested id.
         let repeated: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM runs WHERE id = $1 AND automation_id = $2 AND automation_manual)",
+            "SELECT EXISTS (SELECT FROM runs WHERE id = $1 AND automation_id = $2 AND automation_manual) \
+             OR EXISTS (SELECT FROM automation_messages WHERE asked = $1 AND automation_id = $2)",
         )
         .bind(run_id(run)?)
         .bind(id)
@@ -112,6 +118,11 @@ pub(crate) async fn change_in(mut tx: Tx, change: Change) -> Result<()> {
         return runs::commit(tx).await;
     }
 
+    if let Action::Save { spec } = &change.action
+        && let Some(project) = spec.target.project()
+    {
+        projects::hold(&mut tx, projects::project_id(project)?).await?;
+    }
     let now = sqlx::query_scalar("SELECT now_ms()")
         .fetch_one(&mut *tx)
         .await
@@ -151,6 +162,45 @@ pub(crate) async fn change_in(mut tx: Tx, change: Change) -> Result<()> {
     runs::commit(tx).await
 }
 
+/// Those that name `project`, locked until `tx` ends.
+pub(crate) async fn of_project(tx: &mut Tx, project: Uuid) -> Result<Vec<Uuid>> {
+    let id = || project.to_string();
+    let targets = [
+        Target::Project { project: id() },
+        Target::InProject { project: id() },
+    ];
+    let targets = targets.map(|target| serde_json::to_string(&target));
+    let [says, runs] = targets.map(|target| target.map_err(Error::internal));
+    // As it is written, for a damaged one must not fail them all.
+    sqlx::query_scalar(
+        "SELECT id FROM automations WHERE strpos(spec, $1) > 0 OR strpos(spec, $2) > 0 \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(says?)
+    .bind(runs?)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)
+}
+
+/// Whether the project it works for is archived.
+async fn rests(tx: &mut Tx, target: &Target) -> Result<bool> {
+    let archived = match target {
+        Target::InProject { project } | Target::Project { project } => {
+            sqlx::query_scalar("SELECT archived FROM projects WHERE id = $1")
+                .bind(projects::project_id(project)?)
+        }
+        Target::Repository { repo, .. } => sqlx::query_scalar(
+            "SELECT p.archived FROM projects p JOIN project_repositories r ON r.project = p.id \
+             WHERE r.repo = $1",
+        )
+        .bind(repository(repo)),
+        _ => return Ok(false),
+    };
+    let archived: Option<bool> = archived.fetch_optional(&mut **tx).await.map_err(db)?;
+    Ok(archived.unwrap_or_default())
+}
+
 /// Called with the automation locked. Commands count until their runner
 /// goes away, just as in runs::read_state.
 async fn start(tx: &mut Tx, id: Uuid, spec: &Spec, manual: Option<&str>) -> Result<()> {
@@ -162,15 +212,16 @@ async fn start(tx: &mut Tx, id: Uuid, spec: &Spec, manual: Option<&str>) -> Resu
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
-    if busy {
-        return match manual {
-            Some(_) => Err(automation::busy()),
-            None => Ok(()),
-        };
+    // A slot that comes up while it rests is passed over like a busy one.
+    if busy || (manual.is_none() && rests(tx, &spec.target).await?) {
+        return Err(automation::busy());
     }
     let mut new = spec.cloud_run()?;
     if let Some(run) = manual {
         new.id = run.to_owned();
+    }
+    if let Target::Project { project } = &spec.target {
+        return say(tx, id, project, new, manual).await;
     }
     let (run, made) = runs::create_in(tx, new, String::new()).await?;
     if !made {
@@ -183,6 +234,46 @@ async fn start(tx: &mut Tx, id: Uuid, spec: &Spec, manual: Option<&str>) -> Resu
     .bind(plain(&spec.name))
     .bind(id)
     .bind(manual.is_some())
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Say what `new` is to start with in the conversation of `project`, which is
+/// that run if it has none yet. Never on top of what it does or asks now.
+async fn say(
+    tx: &mut Tx,
+    id: Uuid,
+    project: &str,
+    new: NewRun,
+    manual: Option<&str>,
+) -> Result<()> {
+    let project = projects::project_id(project)?;
+    let background = String::new();
+    let lead = match runs::lock_lead(tx, project).await? {
+        Some(lead) if matches!(lead.run.status, Status::Running | Status::Asking) => {
+            return Err(automation::busy());
+        }
+        Some(lead) => {
+            let message = new.message();
+            runs::send_locked(tx, &lead, message, Origin::User { background }).await?;
+            lead.id
+        }
+        None => {
+            let run = projects::coordinate(tx, project, new, background).await?;
+            run_id(&run.ok_or_else(project::id_taken)?.id)?
+        }
+    };
+    sqlx::query(
+        "INSERT INTO automation_messages (automation_id, run_id, at, manual, asked) \
+         VALUES ($1, $2, now_ms(), $3 IS NOT NULL, $3) ON CONFLICT (automation_id) DO UPDATE SET \
+         run_id = EXCLUDED.run_id, at = EXCLUDED.at, manual = EXCLUDED.manual, \
+         asked = COALESCE(EXCLUDED.asked, automation_messages.asked)",
+    )
+    .bind(id)
+    .bind(lead)
+    .bind(manual.map(run_id).transpose()?)
     .execute(&mut **tx)
     .await
     .map_err(db)?;
@@ -238,7 +329,10 @@ async fn fire(pool: &PgPool, id: Uuid) -> Result<()> {
         Ok((next, spec)) => {
             let problem = match start(&mut tx, id, &spec, None).await {
                 Ok(()) => None,
-                Err(error) if error.code == Code::BadRequest => Some(error.message),
+                Err(error) if error == automation::busy() => None,
+                Err(error) if matches!(error.code, Code::BadRequest | Code::NotFound) => {
+                    Some(error.message)
+                }
                 Err(error) => return Err(error),
             };
             (Some(next), problem)

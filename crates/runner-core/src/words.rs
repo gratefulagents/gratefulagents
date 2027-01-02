@@ -9,10 +9,11 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::commands::{STOPPED_BY_USER, session_of};
-use crate::event::{Answer, Answerer, Browse, Call, Outcome, ToolStatus};
+use crate::event::{Answer, Answerer, Browse, Call, Ended, Outcome, ToolStatus};
 use crate::model::is_web;
 use crate::past;
 use crate::plan::{self, Status};
+use crate::project;
 use crate::tools::visible;
 use crate::{computer, page};
 
@@ -342,11 +343,11 @@ impl Line {
                 }
             }
             "find_tools" => Self::new(Kind::Find, argument(call, "query"), None),
-            crate::project::READ => Self {
+            project::READ => Self {
                 verbs: ("Reading", "Read", "read"),
                 ..Self::new(Kind::Past, "a project decision", None)
             },
-            crate::project::REMEMBER => Self {
+            project::REMEMBER => Self {
                 verbs: ("Saving", "Saved", "save"),
                 ..Self::new(
                     Kind::Use,
@@ -354,26 +355,35 @@ impl Line {
                     Some(argument(call, "text")),
                 )
             },
-            crate::project::START => Self {
+            project::FORGET => Self {
+                verbs: ("Removing", "Removed", "remove"),
+                ..Self::new(Kind::Use, "a project decision", None)
+            },
+            project::BRIEF => Self {
+                verbs: ("Saving", "Saved", "save"),
+                ..Self::new(Kind::Use, "the project brief", Some(argument(call, "text")))
+            },
+            project::START => Self {
                 verbs: ("Starting", "Started", "start"),
                 ..Self::new(
                     Kind::Use,
-                    match argument(call, "workspace") {
-                        workspace if !workspace.is_empty() => format!("a run in {workspace}"),
+                    match (argument(call, "title"), argument(call, "workspace")) {
+                        (title, _) if !title.is_empty() => format!("“{title}”"),
+                        (_, workspace) if !workspace.is_empty() => format!("a run in {workspace}"),
                         _ => "a new run".into(),
                     },
                     Some(argument(call, "prompt")),
                 )
             },
-            crate::project::MESSAGE => Self {
+            project::MESSAGE => Self {
                 verbs: ("Messaging", "Messaged", "message"),
                 ..Self::new(Kind::Use, "a project run", Some(arguments()))
             },
-            crate::project::STOP => Self {
+            project::STOP => Self {
                 verbs: ("Stopping", "Stopped", "stop"),
                 ..Self::new(Kind::Use, "a project run", Some(argument(call, "run")))
             },
-            past::SEARCH | past::READ | crate::project::LIST => {
+            past::SEARCH | past::READ | project::LIST => {
                 let (query, run) = (argument(call, "query"), argument(call, "run"));
                 let verbs = match call.name == past::READ {
                     true if run.trim().is_empty() => (
@@ -553,6 +563,23 @@ impl Line {
         (line, status, output.trim().to_owned())
     }
 
+    /// A `run` that the project's conversation gave work ended, and what of the
+    /// `text` the agent was told of it is for the user: what the run said last.
+    pub fn reported(run: &Ended, text: &str) -> (Self, String) {
+        let verb = match &*run.status {
+            "done" => "Run finished:",
+            "failed" => "Run failed:",
+            "stopped" => "Run stopped:",
+            _ => "Run ended:",
+        };
+        let said = text.split_once("\n\n").map_or("", |(_, said)| said);
+        let line = Self {
+            verbs: (verb, verb, "report"),
+            ..Self::new(Kind::Tell, quoted(&visible(&run.title)), None)
+        };
+        (line, said.to_owned())
+    }
+
     /// The web page it is about.
     pub fn page(&self) -> Option<&Arc<str>> {
         let page = self.detail.as_ref().filter(|_| self.kind == Kind::Page)?;
@@ -674,6 +701,31 @@ pub fn folds(rows: &[Option<bool>]) -> Vec<Range<usize>> {
         at += quiet.max(1);
     }
     folds
+}
+
+/// How a step in the user's project is asked: what the scope of the question
+/// is, and what a yes does. `title` is that of the run it is about.
+pub fn proposal(tool: &str, title: Option<&str>) -> Option<(String, &'static str)> {
+    let called = title.map(|title| format!(", “{}”", quoted(&visible(title))));
+    let called = called.unwrap_or_default();
+    Some(match tool {
+        project::START => ("The new run’s task:".into(), "Start run"),
+        project::MESSAGE => (
+            format!("The run{called}, and your message to it:"),
+            "Send message",
+        ),
+        project::STOP => (format!("The run to stop{called}:"), "Stop run"),
+        project::REMEMBER => (
+            "The decision, as every run here would read it:".into(),
+            "Save decision",
+        ),
+        project::FORGET => ("The decision to remove:".into(), "Remove decision"),
+        project::BRIEF => (
+            "The brief, as every run here would read it:".into(),
+            "Save brief",
+        ),
+        _ => return None,
+    })
 }
 
 /// Who allowed a call or not, and why.
@@ -943,6 +995,48 @@ mod tests {
                 (doing, subagent)
             );
         }
+    }
+
+    #[test]
+    fn a_step_in_the_users_project_says_what_it_is_about_and_what_a_yes_does() {
+        for name in [
+            project::START,
+            project::MESSAGE,
+            project::STOP,
+            project::REMEMBER,
+            project::FORGET,
+            project::BRIEF,
+        ] {
+            assert!(project::is_action(name) && proposal(name, None).is_some());
+        }
+        // Looking changes nothing, so it is never asked this way.
+        for name in [project::LIST, project::READ, "shell"] {
+            assert!(proposal(name, None).is_none());
+        }
+        let about = |title| proposal(project::MESSAGE, title).unwrap().0;
+        assert_eq!(about(None), "The run, and your message to it:");
+        let named = about(Some("Fix the\nlogin"));
+        assert_eq!(named, "The run, “Fix the login”, and your message to it:");
+    }
+
+    #[test]
+    fn a_run_that_ended_is_told_with_what_it_said_last() {
+        let told = |status: &str, text: &str| {
+            let run = Ended {
+                run: "a-1".into(),
+                title: "Fix the login".into(),
+                status: status.into(),
+            };
+            let (line, said) = Line::reported(&run, text);
+            (line.doing(), said)
+        };
+        let text = "[From gratefulagents] It finished. Its last words:\n\nFixed.\n\nTry it.";
+        let (line, said) = told("done", text);
+        assert_eq!(line, "Run finished: Fix the login");
+        assert_eq!(said, "Fixed.\n\nTry it.");
+        let (line, said) = told("failed", "[From gratefulagents] It said nothing.");
+        assert_eq!((&*line, &*said), ("Run failed: Fix the login", ""));
+        assert_eq!(told("limit", "").0, "Run ended: Fix the login");
     }
 
     #[test]

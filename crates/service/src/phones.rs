@@ -540,11 +540,30 @@ async fn user_name() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use remote::Place as _;
     use rig_core::http_client::DynHttpClient;
     use rig_core::test_utils::SequencedHttpClient;
+    use runner_core::event::Outcome;
+    use runner_core::project::Organize;
 
     use super::*;
+    use crate::db::NewRun;
+
+    async fn runs(home: &Path) -> place::Runs {
+        let http = DynHttpClient::new(SequencedHttpClient::default());
+        place::Runs {
+            service: Service::open(home, http).await.unwrap(),
+            state: Arc::default(),
+            push: Arc::new(Push::new(&Push::new_key(), Vec::new()).unwrap()),
+            name: String::new(),
+            user: None,
+            port: 0,
+            stop: CancellationToken::new(),
+            gists: Arc::default(),
+        }
+    }
 
     #[test]
     fn each_user_of_a_mac_begins_at_another_port() {
@@ -567,17 +586,7 @@ mod tests {
     #[tokio::test]
     async fn a_code_is_no_longer_good_once_its_time_is_over() {
         let home = tempfile::tempdir().unwrap();
-        let http = DynHttpClient::new(SequencedHttpClient::default());
-        let place = place::Runs {
-            service: Service::open(home.path(), http).await.unwrap(),
-            state: Arc::default(),
-            push: Arc::new(Push::new(&Push::new_key(), Vec::new()).unwrap()),
-            name: String::new(),
-            user: None,
-            port: 0,
-            stop: CancellationToken::new(),
-            gists: Arc::default(),
-        };
+        let place = runs(home.path()).await;
         let code = remote::secret();
         for (ends_at, good) in [(now(), false), (now() + 60_000, true)] {
             *lock(&place.state.code) = Some(Code {
@@ -587,5 +596,58 @@ mod tests {
             let paired = place.pair(&code, "iPhone", "digest").await;
             assert_eq!(paired.is_ok(), good);
         }
+    }
+
+    #[tokio::test]
+    async fn the_conversation_of_a_project_tells_how_its_workers_end() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let place = runs(home.path()).await;
+        let (service, db) = (&place.service, &place.service.0.db);
+        let create = Organize::Create {
+            name: "Trip".into(),
+            workspace: None,
+        };
+        let trip = service.organize_project(&create).await?.id.unwrap();
+        for id in ["lead", "worker", "own"] {
+            let new = NewRun {
+                id: id.into(),
+                workspace: "/",
+                worktree: None,
+                plain: true,
+                model: "gpt-test",
+                effort: None,
+                prompt: &"Find a hotel".into(),
+                background: String::new(),
+                project: Some(&trip),
+            };
+            db.create(new).await?;
+        }
+        let told = async || {
+            let runs = place.watch_runs().await.unwrap().recv().await.unwrap();
+            let of = |id: &str| {
+                let run = runs.iter().find(|run| run.id == id).unwrap();
+                (run.project.clone(), run.reports)
+            };
+            ["lead", "worker", "own"].map(of)
+        };
+        sqlx::query("UPDATE runs SET delegated = TRUE WHERE id = 'worker'")
+            .execute(db.pool())
+            .await?;
+        // Nobody else would tell them.
+        let trip = || "Trip".to_owned();
+        assert_eq!(
+            told().await,
+            [(trip(), false), (trip(), false), (trip(), false)]
+        );
+        sqlx::query("UPDATE runs SET coordinates = project WHERE id = 'lead'")
+            .execute(db.pool())
+            .await?;
+        // That goes by the project's name itself.
+        let lead = || (String::new(), false);
+        assert_eq!(told().await, [lead(), (trip(), true), (trip(), false)]);
+        // It waits for the user now.
+        db.finish("lead", Outcome::Stopped).await?;
+        assert_eq!(told().await, [lead(), (trip(), false), (trip(), false)]);
+        Ok(())
     }
 }

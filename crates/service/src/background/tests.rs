@@ -57,9 +57,10 @@ fn only_a_newer_build_is_put_in_place() -> Result<()> {
 }
 
 /// An older one would start workers in the conversation's own folder, whatever
-/// the user approved.
+/// the user approved, and runs without a folder outside their project.
 #[tokio::test]
-async fn no_folder_joins_a_project_while_an_older_helper_works() -> Result<()> {
+async fn a_project_gets_nothing_that_an_older_helper_does_not_know() -> Result<()> {
+    use runner_core::mcp::Allowed;
     use runner_core::project::{Organize, Workspace};
 
     let root = tempfile::tempdir()?;
@@ -73,7 +74,13 @@ async fn no_folder_joins_a_project_while_an_older_helper_works() -> Result<()> {
             let Ok(Some(line)) = lines.next_line().await else {
                 continue;
             };
-            let answer = match line.contains("check_workspaces") {
+            let new = [
+                "check_workspaces",
+                "check_conversations",
+                "Project",
+                r#""All""#,
+            ];
+            let answer = match new.iter().any(|new| line.contains(new)) {
                 true => Err(UNKNOWN),
                 false => Ok(Value::Null),
             };
@@ -102,6 +109,32 @@ async fn no_folder_joins_a_project_while_an_older_helper_works() -> Result<()> {
     let error = app.organize_project(&attach).await.unwrap_err();
     assert!(error.to_string().contains("before the update"), "{error}");
     assert_eq!(app.projects().await?, [project.listing().unwrap()]);
+    let id = project.id.as_deref().unwrap();
+    for error in [
+        app.create_project_run(id, "gpt-test", "Look").await,
+        app.create_project_coordinator(id, "gpt-test", "Look").await,
+    ] {
+        assert_eq!(error.unwrap_err().to_string(), UPDATING);
+    }
+    assert!(app.0.db.runs().await?.is_empty());
+    let archive = Organize::Archive {
+        id: id.into(),
+        archived: true,
+    };
+    let servers = Organize::Servers {
+        id: id.into(),
+        servers: Allowed::only([]),
+        was: Allowed::default(),
+    };
+    for change in [archive, servers] {
+        let error = app.organize_project(&change).await.unwrap_err();
+        assert_eq!(error.to_string(), UPDATING);
+    }
+    let now = app.project_by_id(id).await?;
+    assert!(!now.archived && now.servers.is_all());
+    let error = app.slack(Some(id)).await.unwrap_err();
+    assert_eq!(error.message, UPDATING);
+    assert!(app.slack_connections().await.unwrap().is_none());
     older.abort();
     Ok(())
 }

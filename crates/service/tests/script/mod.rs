@@ -9,12 +9,16 @@ use rig_core::test_utils::{
 };
 use serde_json::{Value, json};
 
+/// What only the instructions of a project's conversation say.
+const LEAD: &[u8] = b"the user's project coordinator in gratefulagents";
+
 #[derive(Clone)]
 pub struct Script {
     pub models: RecordingHttpClient,
     pub claude: SequencedHttpClient,
     pub copilot: RecordingHttpClient,
     turns: SequencedHttpClient,
+    lead: Option<SequencedHttpClient>,
 }
 
 impl Script {
@@ -26,7 +30,16 @@ impl Script {
                 json!({"data":[{"id":runner_core::claude::DEFAULT_MODEL}]}).to_string(),
             )]),
             turns: SequencedHttpClient::new(replies),
+            lead: None,
         }
+    }
+
+    /// What a project's conversation says. It goes on beside the runs it gives
+    /// work, so nobody knows which of them asks first.
+    #[allow(dead_code)]
+    pub fn leading(mut self, replies: impl IntoIterator<Item = MockHttpResponse>) -> Self {
+        self.lead = Some(SequencedHttpClient::new(replies));
+        self
     }
 
     /// What the agent and reviewer asked, apart from the list.
@@ -65,6 +78,8 @@ impl HttpClientExt for Script {
         &self,
         request: Request<Bytes>,
     ) -> impl Future<Output = Sent<StreamingResponse>> + Send {
-        self.turns.send_streaming(request)
+        let leads = request.body().windows(LEAD.len()).any(|part| part == LEAD);
+        let lead = self.lead.as_ref().filter(|_| leads);
+        lead.unwrap_or(&self.turns).send_streaming(request)
     }
 }

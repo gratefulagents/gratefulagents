@@ -47,7 +47,7 @@ pub async fn tell<P: Place>(place: Arc<P>) {
                     if let Some(old) = telling.remove(&run.id) {
                         old.abort();
                     }
-                    if let Some(news) = last.and_then(|last| News::of(last, now)) {
+                    if let Some(news) = last.and_then(|last| run.news(last)) {
                         let id = run.id.clone();
                         telling.insert(id, tasks.spawn(about(place.clone(), run, news)));
                     }
@@ -238,6 +238,53 @@ mod tests {
 
     use super::*;
 
+    fn run(id: &str) -> Run {
+        Run {
+            id: id.into(),
+            title: String::new(),
+            project: String::new(),
+            folder: String::new(),
+            status: Status::Done,
+            asks: false,
+            unread: true,
+            says: None,
+            model: String::new(),
+            effort: None,
+            updated_at: 0,
+            commands: Vec::new(),
+            subagents: Default::default(),
+            reports: false,
+        }
+    }
+
+    #[test]
+    fn how_a_run_ended_that_reports_is_told_by_its_conversation() {
+        let news = |reports, status| {
+            let asks = status == Status::Asking;
+            let now = Run {
+                status,
+                asks,
+                reports,
+                ..run("a")
+            };
+            now.news((Status::Running, false))
+        };
+        for (status, own, reported) in [
+            (Status::Done, Some(News::Done), None),
+            (Status::Failed, Some(News::Failed), None),
+            (Status::Asking, Some(News::Asks), Some(News::Asks)),
+            (
+                Status::Interrupted,
+                Some(News::Interrupted),
+                Some(News::Interrupted),
+            ),
+            (Status::Stopped, None, None),
+        ] {
+            assert_eq!(news(false, status), own, "{status:?}");
+            assert_eq!(news(true, status), reported, "{status:?}");
+        }
+    }
+
     /// Whether the user sees what is new about a run on a page that is open,
     /// which says it shows that and whether they saw it after so many seconds.
     /// And how many it takes to know.
@@ -278,21 +325,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_phone_finds_out_which_of_its_notifications_are_gone() {
         let heard = Heard::default();
-        let runs = ["a", "b", "c"].map(|id| Run {
-            id: id.into(),
-            title: String::new(),
-            project: String::new(),
-            folder: String::new(),
-            status: Status::Done,
-            asks: false,
-            unread: true,
-            says: None,
-            model: String::new(),
-            effort: None,
-            updated_at: 0,
-            commands: Vec::new(),
-            subagents: Default::default(),
-        });
+        let runs = ["a", "b", "c"].map(run);
         heard.listed(&runs);
         for run in ["a", "b", "c"] {
             heard.told("iPhone", run);

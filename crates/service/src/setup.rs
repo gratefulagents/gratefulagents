@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use api::automation::Spec;
 use runner_core::connectors;
 use runner_core::event::Place;
 use runner_core::mcp::{self, Config, Server, Start};
@@ -64,15 +65,38 @@ pub(crate) struct RunSetup {
     pub(crate) service: Service,
     pub(crate) run: crate::Run,
     pub(crate) context: Option<Project>,
+    /// Those of `context`, with what this turn changed.
+    pub(crate) notes: Arc<Mutex<Notes>>,
     pub(crate) running: Arc<crate::Running>,
 }
 
-const NO_PROJECT: &str = "this run has no folder, so there is no project to allow a command in";
+const NO_FOLDER: &str = "this run has no folder, so there is no project to allow a command in";
 
 impl RunSetup {
+    pub(crate) fn new(
+        service: Service,
+        run: crate::Run,
+        context: Option<Project>,
+        running: Arc<crate::Running>,
+    ) -> Self {
+        let notes = context.as_ref().map(|project| project.notes.clone());
+        Self {
+            service,
+            run,
+            context,
+            notes: Arc::new(Mutex::new(notes.unwrap_or_default())),
+            running,
+        }
+    }
+
     /// The workspace, if a project is in it.
     fn project(&self) -> Option<&Path> {
         self.run.folder().map(|_| Path::new(&self.run.workspace))
+    }
+
+    async fn automation(&self, schedule: &Schedule) -> Result<Spec> {
+        let project = self.context.as_ref().and_then(|p| p.id.as_deref());
+        self.run.automation(schedule, project).await
     }
 }
 
@@ -247,8 +271,9 @@ impl Setup for RunSetup {
         self.run.coordinator
     }
 
-    fn project_notes(&self) -> Option<&Notes> {
-        self.context.as_ref().map(|p| &p.notes)
+    fn project_notes(&self) -> Option<Notes> {
+        let notes = || crate::lock(&self.notes).clone();
+        self.context.is_some().then(notes)
     }
 
     fn project_workspaces(&self) -> &[Workspace] {
@@ -269,9 +294,17 @@ impl Setup for RunSetup {
     }
 
     async fn show(&self) -> Result<String> {
+        if self.run.coordinator {
+            return Ok(format!(
+                "This Mac tells it nothing of the user's servers and skills.\n\n\
+                 This Mac’s time zone: {}.\n",
+                api::automation::local_timezone()
+            ));
+        }
         let service = &self.service;
         let project = self.project();
         let servers = service.servers_in(project, self.run.folder())?;
+        let allowed = service.allowed_servers(&self.run).await?;
         let and_project = |file: Option<PathBuf>| match file {
             Some(file) => format!(", this project's in {}", file.display()),
             None => String::new(),
@@ -293,11 +326,16 @@ impl Setup for RunSetup {
             signed_in,
         } in servers
         {
+            let used = allowed.has(&name);
             let notes = [
                 (!project, "the user's"),
                 (project, "this project's"),
                 (project && !trusted, "not trusted, so it does not start"),
-                (shadowed, "the user's of the same name starts instead"),
+                (
+                    shadowed && used,
+                    "the user's of the same name starts instead",
+                ),
+                (!project && !used, agent::LEFT_OUT),
                 (server.disabled, "switched off"),
                 (signed_in, "signed in"),
             ];
@@ -397,16 +435,16 @@ impl Setup for RunSetup {
     }
 
     async fn preview(&self, schedule: &Schedule) -> Result<(String, String)> {
-        Ok(self.run.automation(schedule).await?.preview(Place::Mac)?)
+        Ok(self.automation(schedule).await?.preview(Place::Mac)?)
     }
 
     async fn change(&self, change: &Change, call_id: &str) -> Result<()> {
         anyhow::ensure!(
-            !self.coordinator(),
-            "The project conversation can’t change your setup."
+            !self.coordinator() || matches!(change, Change::CreateAutomation(_)),
+            agent::ONLY_SCHEDULES
         );
         let service = &self.service;
-        match change {
+        let made = match change {
             Change::Connect { name } => {
                 let connector = connectors::named(name)
                     .with_context(|| format!("{name} is not in the directory"))?;
@@ -439,7 +477,7 @@ impl Setup for RunSetup {
                 ..service.defaults()?
             }),
             Change::CreateAutomation(schedule) => {
-                let spec = self.run.automation(schedule).await?;
+                let spec = self.automation(schedule).await?;
                 let events = service.all_events(&self.run.id).await?;
                 let calls = api::allowed(&events, change, Some(&spec.scope(Place::Mac)));
                 anyhow::ensure!(
@@ -452,10 +490,10 @@ impl Setup for RunSetup {
             }
             Change::AllowCommand { .. } => {
                 let rules = change.rules().context("the command cannot be covered")?;
-                service.add_rules(self.run.folder().context(NO_PROJECT)?, rules)
+                service.add_rules(self.run.folder().context(NO_FOLDER)?, rules)
             }
             Change::ForgetCommand { command } => {
-                let folder = self.run.folder().context(NO_PROJECT)?;
+                let folder = self.run.folder().context(NO_FOLDER)?;
                 let rules = service.rules(folder)?;
                 let rule = rules.iter().find(|rule| rule.shown() == *command);
                 service.remove_rule(folder, rule.context("it is not there any more")?)
@@ -465,6 +503,11 @@ impl Setup for RunSetup {
                 agent::forgotten(now, text)
                     .context("the standing instructions have no such paragraph")
             }),
+        };
+        made?;
+        match change.wants() {
+            Some(name) => service.allow_server(&self.run, name).await,
+            None => Ok(()),
         }
     }
 
@@ -494,7 +537,10 @@ impl Setup for RunSetup {
     fn about_workspace(&self) -> Option<String> {
         match &self.run.worktree {
             Some(worktree) => Some(worktree.about()),
-            None => self.run.plain.then(|| crate::plain::ABOUT.to_owned()),
+            None => self.run.plain.then(|| match self.context {
+                Some(_) => crate::plain::IN_PROJECT.into(),
+                None => crate::plain::ABOUT.into(),
+            }),
         }
     }
 
@@ -503,14 +549,17 @@ impl Setup for RunSetup {
             change,
             Change::AllowCommand { .. } | Change::ForgetCommand { .. }
         );
-        (of_project && self.run.folder().is_none()).then(|| NO_PROJECT.into())
+        (of_project && self.run.folder().is_none()).then(|| NO_FOLDER.into())
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
         if self.coordinator() {
             return Ok(None);
         }
-        let usable = self.service.usable(self.project(), self.run.folder());
+        let allowed = self.service.allowed_servers(&self.run).await?;
+        let usable = self
+            .service
+            .usable(self.project(), self.run.folder(), &allowed);
         Ok(usable
             .into_iter()
             .find(|(started, _)| started == name)

@@ -12,9 +12,38 @@ pub mod read;
 pub mod views;
 pub mod web;
 
+use api::Run;
 pub use runner_core::github::repository;
 use serde_json::{Value, json};
 pub use web::Web;
+
+/// The project a connection is for, if it is for one alone.
+#[derive(Clone, Copy)]
+pub struct Project<'a> {
+    pub title: &'a str,
+    /// Whether the owner's DMs go to its conversation.
+    pub conversation: bool,
+}
+
+impl Project<'_> {
+    /// How the owner reaches the conversation.
+    pub fn hint(&self) -> &'static str {
+        match self.conversation {
+            true => {
+                "Messages here go to the project’s conversation, which knows its runs and can start more. Send `!new TASK` to start a run yourself."
+            }
+            false => {
+                "Send `!project MESSAGE` to talk to the project’s conversation, which knows its runs and can start more."
+            }
+        }
+    }
+}
+
+/// Whether `run` works on a repository. A project's conversation does not, even
+/// one that was begun on one.
+pub fn on_repository(run: &Run) -> bool {
+    !run.repo.is_empty() && !run.coordinator
+}
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex

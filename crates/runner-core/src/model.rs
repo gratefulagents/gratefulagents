@@ -33,6 +33,13 @@ pub fn when(at: i64) -> Option<String> {
     Some(format!("{time} on {}", zoned.strftime("%A %-d %B")))
 }
 
+/// The day of `at`, in milliseconds since 1970, such as "2 January 2027".
+pub fn day(at: i64) -> Option<String> {
+    let at = jiff::Timestamp::from_millisecond(at).ok()?;
+    let zoned = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    Some(zoned.strftime("%-d %B %Y").to_string())
+}
+
 /// Only a subscription refusal with a known reset can be waited out. Keep
 /// the time separate from the safe explanation shown if the run stops.
 #[derive(Debug)]

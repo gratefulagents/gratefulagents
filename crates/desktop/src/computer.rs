@@ -378,6 +378,8 @@ impl Main {
             Some("Wait for this turn to finish before sharing.")
         } else if self.shown.is_none() && self.copies.chosen().is_some() {
             Some("Start the run in its separate copy first, then share.")
+        } else if self.shown.is_none() && self.next_project(cx).is_some() {
+            Some("Start the run in its project first, then share.")
         } else if self.shown.is_none() && (self.folders.is_cloning() || self.copies.is_making()) {
             Some("Wait for the folder to be ready.")
         } else {

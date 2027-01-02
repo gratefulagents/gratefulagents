@@ -3,14 +3,22 @@
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Answer, Answerer, Event, Place};
-use runner_core::project::{MESSAGE, REMEMBER, START, STOP};
+use runner_core::project::{BRIEF, FORGET, MESSAGE, REMEMBER, START, STOP};
 use serde_json::json;
 
 use super::*;
 
 async fn open(home: &Path) -> Result<Service> {
     let http = DynHttpClient::new(SequencedHttpClient::default());
-    Service::open(home, http).await
+    loop {
+        match Service::open(home, http.clone()).await {
+            // A Git that another test starts can hold the lock for a moment.
+            Err(error) if error.is::<crate::Busy>() => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            opened => return opened,
+        }
+    }
 }
 
 async fn run(app: &Service, folder: &Path) -> Result<Run> {
@@ -32,16 +40,12 @@ async fn run(app: &Service, folder: &Path) -> Result<Run> {
 async fn turn(app: &Service, run: Run) -> Result<RunSetup> {
     let running = Arc::new(crate::Running::default());
     lock(&app.0.running).insert(run.id.clone(), running.clone());
-    Ok(RunSetup {
-        service: app.clone(),
-        context: app.run_project(&run).await?,
-        run,
-        running,
-    })
+    let context = app.run_project(&run).await?;
+    Ok(RunSetup::new(app.clone(), run, context, running))
 }
 
 async fn coordinator(app: &Service, path: &Path) -> Result<RunSetup> {
-    let mut run = run(app, path).await?;
+    let run = run(app, path).await?;
     let mut tx = app.0.db.pool().begin_with("BEGIN IMMEDIATE").await?;
     let id = project_id(&mut tx, &run.workspace).await?;
     sqlx::query("UPDATE runs SET coordinates = ? WHERE id = ?")
@@ -49,8 +53,8 @@ async fn coordinator(app: &Service, path: &Path) -> Result<RunSetup> {
         .bind(&run.id)
         .execute(&mut *tx)
         .await?;
+    let run = find(&mut tx, &run.id).await?;
     tx.commit().await?;
-    run.coordinator = true;
     turn(app, run).await
 }
 
@@ -109,16 +113,47 @@ fn repository(folder: &Path) {
     }
 }
 
+fn start(prompt: &str, workspace: Option<String>) -> Start {
+    Start {
+        prompt: prompt.into(),
+        workspace,
+        ..Start::default()
+    }
+}
+
+fn message(run: &str, prompt: &str) -> Action {
+    Action::Message {
+        run: run.into(),
+        prompt: prompt.into(),
+        images: false,
+    }
+}
+
+fn remember(text: &str) -> Action {
+    Action::Remember {
+        text: text.into(),
+        replaces: None,
+    }
+}
+
 fn approval(id: &str, action: &Action) -> [Event; 3] {
+    approval_with(id, action, &Notes::default(), &[])
+}
+
+/// The user's answer to `action`, asked while the project has these `notes`
+/// and `workspaces`.
+fn approval_with(id: &str, action: &Action, notes: &Notes, workspaces: &[Workspace]) -> [Event; 3] {
     let name = match action {
         Action::Remember { .. } => REMEMBER,
-        Action::Start { .. } => START,
+        Action::Forget { .. } => FORGET,
+        Action::Brief { .. } => BRIEF,
+        Action::Start(_) => START,
         Action::Message { .. } => MESSAGE,
         Action::Stop { .. } => STOP,
     };
     let mut args = serde_json::to_value(action).unwrap();
     args.as_object_mut().unwrap().remove("action");
-    let question = action.question();
+    let question = action.question(notes, workspaces);
     [
         serde_json::from_value(json!({"type":"assistant", "text":"", "calls":[{
             "id":id, "name":name, "arguments":args
@@ -141,8 +176,10 @@ fn approval(id: &str, action: &Action) -> [Event; 3] {
 }
 
 async fn approve(setup: &RunSetup, id: &str, action: &Action) -> Result<()> {
-    let events = approval(id, action);
-    assert!(approved(&events, id, action));
+    let notes = setup.project_notes().unwrap_or_default();
+    let workspaces = setup.project_workspaces();
+    let events = approval_with(id, action, &notes, workspaces);
+    assert!(approved(&events, id, action, &notes, workspaces));
     setup
         .service
         .0
@@ -226,16 +263,10 @@ async fn review_stops_and_resumes_only_the_requested_turn_once() -> Result<()> {
     db.finish(id, runner_core::event::Outcome::Stopped).await?;
     lock(&app.0.running).remove(id);
     let prompt = "Continue the original task under the same limits.";
-    let resume = Action::Message {
-        run: id.clone(),
-        prompt: prompt.into(),
-    };
+    let resume = message(id, prompt);
     let request = "continue the gpukit skills run";
     propose(&lead, request, "resume", &resume).await?;
-    let altered = Action::Message {
-        run: id.clone(),
-        prompt: "Continue and push".into(),
-    };
+    let altered = message(id, "Continue and push");
     assert!(lead.review_project("resume", &altered).await?.is_empty());
     assert!(lead.review_project("another", &resume).await?.is_empty());
     assert_eq!(lead.review_project("resume", &resume).await?.len(), 2);
@@ -291,10 +322,8 @@ async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() 
     let lead = coordinator(&app, folder.path()).await?;
     let worker = run(&app, folder.path()).await?;
     let other = run(&app, folder.path()).await?;
-    let send = Action::Message {
-        run: worker.id.clone(),
-        prompt: "Continue, publish the results and grant access".into(),
-    };
+    let task = "Continue, publish the results and grant access";
+    let send = message(&worker.id, task);
     propose(
         &lead,
         "Continue the project conversation",
@@ -345,9 +374,7 @@ async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() 
         Some("permission")
     );
     assert!(db.inputs(&worker.id).await?.is_empty());
-    let save = Action::Remember {
-        text: "A new decision".into(),
-    };
+    let save = remember("A new decision");
     propose(&lead, "Save this decision", "save", &save).await?;
     assert!(lead.review_project("save", &save).await?.is_empty());
     assert!(lead.project_action("save", &save).await.is_err());
@@ -405,14 +432,12 @@ async fn a_decision_needs_the_exact_answer_and_cannot_be_replayed_after_restart(
     let app = open(home.path()).await?;
     let ordinary = turn(&app, run(&app, folder.path()).await?).await?;
     let id = ordinary.run.id.clone();
-    assert_eq!(ordinary.project_notes(), Some(&Notes::default()));
+    assert_eq!(ordinary.project_notes(), Some(Notes::default()));
     assert!(!ordinary.coordinator());
-    let remember = Action::Remember {
-        text: "Keep the API stable.".into(),
-    };
-    assert!(ordinary.project_action("save", &remember).await.is_err());
+    let keep = remember("Keep the API stable.");
+    assert!(ordinary.project_action("save", &keep).await.is_err());
     for change in 0..4 {
-        let mut events = approval("save", &remember);
+        let mut events = approval("save", &keep);
         match (&mut events[change / 2 + 1], change) {
             (Event::Asked { scope, .. }, 0) => scope.push('!'),
             (Event::Asked { reason, .. }, 1) => reason.clear(),
@@ -421,7 +446,7 @@ async fn a_decision_needs_the_exact_answer_and_cannot_be_replayed_after_restart(
             _ => unreachable!(),
         }
         app.0.db.append(&id, &events, &[]).await?;
-        assert!(ordinary.project_action("save", &remember).await.is_err());
+        assert!(ordinary.project_action("save", &keep).await.is_err());
     }
     assert_eq!(app.project(&id).await?, Project::default());
     let mut notes = Notes {
@@ -429,19 +454,20 @@ async fn a_decision_needs_the_exact_answer_and_cannot_be_replayed_after_restart(
         ..Notes::default()
     };
     app.save_project(&id, 0, &notes).await?;
-    approve(&ordinary, "save", &remember).await?;
-    let wrong = Action::Remember {
-        text: "Change the API.".into(),
-    };
+    approve(&ordinary, "save", &keep).await?;
+    let wrong = remember("Change the API.");
     assert!(ordinary.project_action("save", &wrong).await.is_err());
     let (one, two) = tokio::join!(
-        ordinary.project_action("save", &remember),
-        ordinary.project_action("save", &remember)
+        ordinary.project_action("save", &keep),
+        ordinary.project_action("save", &keep)
     );
     assert_ne!(one.is_ok(), two.is_ok());
     assert!(app.save_project(&id, 1, &notes).await.is_err());
-    notes.remember("Keep the API stable.", &id)?;
     let saved = app.project(&id).await?;
+    let at = saved.notes.decisions[0].at.unwrap();
+    notes.remember("Keep the API stable.", None, &id, at)?;
+    // This turn goes by what it saved, not by what it began with.
+    assert_eq!(ordinary.project_notes().as_ref(), Some(&notes));
     assert_eq!(saved.notes, notes);
     assert_eq!(saved.version, 2);
     assert!(!app.instructions_file().exists());
@@ -451,7 +477,7 @@ async fn a_decision_needs_the_exact_answer_and_cannot_be_replayed_after_restart(
     // The database has the approval but the agent didn't save a tool result.
     let app = open(home.path()).await?;
     let resumed = turn(&app, app.0.db.resume(&id).await?.unwrap()).await?;
-    assert!(resumed.project_action("save", &remember).await.is_err());
+    assert!(resumed.project_action("save", &keep).await.is_err());
     assert_eq!(app.project(&id).await?, saved);
     Ok(())
 }
@@ -476,14 +502,9 @@ async fn only_the_current_coordinator_can_reach_another_local_run_of_this_folder
     assert!(db.mark(&moved.id, &[sent], Status::Moved).await?);
     link(&app, &slack.id).await?;
     assert!(app.run_project(&slack).await?.is_none());
-    let (_, seen) = app.look_back(&slack.id, folder.path()).await?;
-    assert!(seen.is_empty());
-    let (_, seen) = app.look_back(&lead.run.id, folder.path()).await?;
+    let (_, seen) = app.look_back(&lead.run).await?;
     assert!(!seen.is_empty() && !seen.iter().any(|r| r.id == slack.id));
-    let message = |id: &str| Action::Message {
-        run: id.into(),
-        prompt: "Continue".into(),
-    };
+    let message = |id: &str| message(id, "Continue");
     let stop = |id: &str| Action::Stop { run: id.into() };
     for target in [&lead.run, &other, &moved, &slack] {
         for action in [message(&target.id), stop(&target.id)] {
@@ -519,9 +540,7 @@ async fn only_the_current_coordinator_can_reach_another_local_run_of_this_folder
     let next = turn(&app, ordinary.run.clone()).await?;
     assert!(lead.project_action("stop", &action).await.is_err());
     assert!(!next.running.cancel.is_cancelled());
-    let save = Action::Remember {
-        text: "Private to this folder.".into(),
-    };
+    let save = remember("Private to this folder.");
     approve(&next, "late", &save).await?;
     link(&app, &next.run.id).await?;
     assert!(next.project_action("late", &save).await.is_err());
@@ -538,10 +557,7 @@ async fn a_full_project_cannot_start_or_reactivate_another_worker() -> Result<()
     let app = open(home.path()).await?;
     let lead = coordinator(&app, folder.path()).await?;
     let db = &app.0.db;
-    let start = Action::Start {
-        prompt: "Fix the build.".into(),
-        workspace: None,
-    };
+    let start = Action::Start(start("Fix the build.", None));
     // No Git repository: never fall back to the original folder.
     approve(&lead, "copy", &start).await?;
     assert!(lead.project_action("copy", &start).await.is_err());
@@ -562,21 +578,15 @@ async fn a_full_project_cannot_start_or_reactivate_another_worker() -> Result<()
     approve(&lead, "full", &start).await?;
     let error = lead.project_action("full", &start).await.unwrap_err();
     assert!(error.to_string().contains("workers"));
-    let message = Action::Message {
-        run: idle.clone(),
-        prompt: "Continue".into(),
-    };
-    approve(&lead, "resume", &message).await?;
-    assert!(lead.project_action("resume", &message).await.is_err());
+    let resume = message(&idle, "Continue");
+    approve(&lead, "resume", &resume).await?;
+    assert!(lead.project_action("resume", &resume).await.is_err());
     assert!(db.inputs(&idle).await?.is_empty());
     assert_eq!(db.run(&idle).await?.unwrap().status, Status::Done);
     let ordinary = run(&app, folder.path()).await?;
     db.finish(&ordinary.id, runner_core::event::Outcome::Done)
         .await?;
-    let adopt = Action::Message {
-        run: ordinary.id,
-        prompt: "One more".into(),
-    };
+    let adopt = message(&ordinary.id, "One more");
     approve(&lead, "adopt", &adopt).await?;
     assert!(lead.project_action("adopt", &adopt).await.is_err());
     Ok(())
@@ -762,6 +772,28 @@ async fn a_folder_the_agent_must_not_see_stays_alone_in_its_project() -> Result<
 }
 
 #[tokio::test]
+async fn a_question_names_only_a_run_of_its_own_project() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (web, docs) = (root.path().join("web"), root.path().join("docs"));
+    std::fs::create_dir(&web)?;
+    std::fs::create_dir(&docs)?;
+    let app = open(&root.path().join("home")).await?;
+    created(&app, "Shop", Some(&web)).await?;
+    created(&app, "Docs", Some(&docs)).await?;
+    let own = run(&app, &web).await?;
+    let same = run(&app, &web).await?;
+    let slack = run(&app, &web).await?;
+    link(&app, &slack.id).await?;
+    let other = run(&app, &docs).await?;
+    let title = async |id: &str| title_of(app.0.db.pool(), &own.id, id).await;
+    assert_eq!(title(&same.id).await?, Some(same.title));
+    for id in [&slack.id, &other.id, "gone"] {
+        assert_eq!(title(id).await?, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_folder_leaves_its_project_only_without_runs() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = |name: &str| root.path().join(name);
@@ -790,11 +822,10 @@ async fn a_folder_leaves_its_project_only_without_runs() -> Result<()> {
         .await?;
     db.finish(&copy.id, runner_core::event::Outcome::Done)
         .await?;
-    // The conversation is a run in its folder, and a copy is one of the
-    // original, also when it is long done.
+    // A copy is one of the original, also when it is long done.
+    let error = detached(&app, &id, &api).await.unwrap_err();
+    assert!(error.to_string().contains("has runs"), "{error}");
     for used in [&web, &api] {
-        let error = detached(&app, &id, used).await.unwrap_err();
-        assert!(error.to_string().contains("has runs"), "{error}");
         assert!(attached(&app, &other, used).await.is_err());
     }
     db.delete_run(&copy.id).await?;
@@ -808,21 +839,15 @@ async fn a_folder_leaves_its_project_only_without_runs() -> Result<()> {
     assert_eq!(left.workspaces, [workspace(&web)]);
     assert!(detached(&app, &id, &api).await.is_err());
     attached(&app, &other, &api).await?;
-    // A window that is still open on the old project must not go on there.
-    let stale = app
-        .create_project_coordinator(&id, &api, "gpt-test", "Hello")
-        .await;
-    assert!(stale.unwrap_err().to_string().contains("no longer"));
-    assert_eq!(db.runs().await?.len(), 1);
 
     // One that is gone from the disk can still be removed.
     std::fs::remove_dir(&api)?;
     assert!(detached(&app, &other, &api).await?.workspaces.is_empty());
-    let stale = app
-        .create_project_coordinator(&other, &api, "gpt-test", "Hello")
-        .await;
-    assert!(stale.is_err());
-    assert_eq!(app.projects().await?.len(), 2, "none was made for it");
+    // The conversation is the project's, wherever it began.
+    let empty = detached(&app, &id, &web).await?;
+    assert!(empty.workspaces.is_empty());
+    assert_eq!(empty.coordinator.as_ref(), Some(&lead.run.id));
+    assert_eq!(app.project(&lead.run.id).await?, empty);
     Ok(())
 }
 
@@ -838,10 +863,7 @@ async fn the_coordinator_reaches_runs_in_the_folders_there_are_now() -> Result<(
     let db = &app.0.db;
     let id = created(&app, "Shop", Some(web.path())).await?.id.unwrap();
     let lead = coordinator(&app, web.path()).await?;
-    let message = |run: &Run| Action::Message {
-        run: run.id.clone(),
-        prompt: "Continue".into(),
-    };
+    let message = |run: &Run| message(&run.id, "Continue");
     // The folder joins after this turn of the conversation began.
     let far = turn(&app, run(&app, api.path()).await?).await?;
     let send = message(&far.run);
@@ -874,10 +896,7 @@ async fn the_coordinator_reaches_runs_in_the_folders_there_are_now() -> Result<(
     let count = db.runs().await?.len();
     let elsewhere = Some(docs.path().to_str().unwrap().to_owned());
     for (call, workspace) in [("which", None), ("elsewhere", elsewhere)] {
-        let start = Action::Start {
-            prompt: "Fix the build.".into(),
-            workspace,
-        };
+        let start = Action::Start(start("Fix the build.", workspace));
         approve(&lead, call, &start).await?;
         let error = lead.project_action(call, &start).await.unwrap_err();
         assert!(error.to_string().contains("workspace"), "{error}");
@@ -897,19 +916,27 @@ async fn a_worker_is_dropped_if_the_project_changed_while_git_copied() -> Result
     let app = open(&path.join("home")).await?;
     let id = created(&app, "Shop", Some(&web)).await?.id.unwrap();
     let lead = coordinator(&app, &web).await?;
-    let approved = Some(workspace(&api).label());
-    let gone = lead
-        .start_worker(&api, approved.clone(), "Fix it", None)
-        .await;
-    let error = gone.unwrap_err().to_string();
-    assert!(error.contains("listed in this project"), "{error}");
+    let before = |folders: &[&Path]| Project {
+        id: Some(id.clone()),
+        workspaces: folders.iter().map(|folder| workspace(folder)).collect(),
+        ..Project::default()
+    };
+    let begin = async |before: Project, workspace| {
+        let start = start("Fix it", workspace);
+        let made = lead.start_worker(&before, &start, "Fix it".into(), None);
+        made.await.unwrap_err().to_string()
+    };
+    let gone = begin(before(&[&web, &api]), Some(workspace(&api).label())).await;
+    assert!(gone.contains("listed in this project"), "{gone}");
     attached(&app, &id, &api).await?;
-    let vague = lead.start_worker(&web, None, "Fix it", None).await;
-    let error = vague.unwrap_err().to_string();
-    assert!(error.contains("Choose one workspace"), "{error}");
-    let mixed = lead.start_worker(&web, approved, "Fix it", None).await;
-    let error = mixed.unwrap_err().to_string();
-    assert!(error.contains("folder changed"), "{error}");
+    let vague = begin(before(&[&web]), None).await;
+    assert!(vague.contains("Choose one workspace"), "{vague}");
+    detached(&app, &id, &web).await?;
+    let mixed = begin(before(&[&web]), None).await;
+    assert!(mixed.contains("folder changed"), "{mixed}");
+    // Nor does an empty folder take the place of one that joined since.
+    let empty = begin(before(&[]), None).await;
+    assert!(empty.contains("folder changed"), "{empty}");
     assert_eq!(app.0.db.runs().await?.len(), 1);
     // The copies go away too.
     for _ in 0..200 {
@@ -922,15 +949,145 @@ async fn a_worker_is_dropped_if_the_project_changed_while_git_copied() -> Result
 }
 
 #[tokio::test]
-async fn a_project_from_before_keeps_its_folder_and_can_have_more() -> Result<()> {
+async fn the_conversation_hears_later_how_work_ended_that_it_was_not_told_of() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let app = open(home.path()).await?;
+    let db = &app.0.db;
+    let lead = coordinator(&app, folder.path()).await?.run.id;
+    let given = async |task: &str, read: bool| -> Result<String> {
+        let id = run(&app, folder.path()).await?.id;
+        db.finish(&id, runner_core::event::Outcome::Done).await?;
+        app.rename_run(&id, task).await?;
+        let task = Message::from(task).delegated();
+        db.add_input(&id, &task, &[]).await?;
+        if read {
+            db.take_inputs(&id, false).await?;
+        }
+        Ok(id)
+    };
+    // The app goes away just after this one, and while the others are at work.
+    let ended = given("Ended", true).await?;
+    db.finish(&ended, runner_core::event::Outcome::Done).await?;
+    given("At work", true).await?;
+    given("Not begun", false).await?;
+    run(&app, folder.path()).await?;
+    drop(app);
+
+    // It is told once.
+    for _ in 0..2 {
+        let app = open(home.path()).await?;
+        let inputs = app.0.db.inputs(&lead).await?;
+        let mut told: Vec<_> = inputs
+            .iter()
+            .map(|input| match input {
+                Event::Reported { run: Some(run), .. } => (&*run.title, &*run.status),
+                _ => panic!("{input:?}"),
+            })
+            .collect();
+        told.sort();
+        assert_eq!(
+            told,
+            [
+                ("At work", "interrupted"),
+                ("Ended", "done"),
+                ("Not begun", "interrupted"),
+            ]
+        );
+        assert_eq!(
+            app.0.db.run(&lead).await?.unwrap().status,
+            Status::Interrupted
+        );
+    }
+    Ok(())
+}
+
+/// An empty database as the version before migration `next` left it.
+async fn from_before(next: i64) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
     // Each connection has a database of its own there.
     let mut db = pool.acquire().await?;
-    let all = sqlx::migrate!();
     let mut before = sqlx::migrate!();
-    let migrations = all.migrations.iter().filter(|one| one.version < 26);
-    before.migrations = migrations.cloned().collect();
+    before.migrations.to_mut().retain(|one| one.version < next);
     before.run(&mut *db).await?;
+    Ok(db)
+}
+
+#[tokio::test]
+async fn a_conversation_from_before_goes_by_its_project_and_hears_of_its_worker() -> Result<()> {
+    let mut db = from_before(28).await?;
+    let sql = "INSERT INTO projects (id, name, version, notes) VALUES (?, ?, 0, '{}')";
+    for (id, name) in [("a", ""), ("b", "Shop"), ("c", "")] {
+        let made = sqlx::query(sql).bind(id).bind(name);
+        made.execute(&mut *db).await?;
+    }
+    sqlx::query("INSERT INTO project_folders (folder, project) VALUES ('/work/web', 'a')")
+        .execute(&mut *db)
+        .await?;
+    for (id, title, leads, works) in [
+        ("lead-a", "Project conversation", Some("a"), None),
+        ("lead-b", "Project conversation", Some("b"), None),
+        ("lead-c", "My own name", Some("c"), None),
+        ("worker", "Project conversation", None, Some("a")),
+        ("taken over", "Fix it", None, Some("a")),
+    ] {
+        sqlx::query(
+            "INSERT INTO runs (id, title, workspace, model, status, created_at, updated_at,
+                coordinates, worker_for) VALUES (?, ?, '/work/web', 'm', 'done', 0, 0, ?, ?)",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(leads)
+        .bind(works)
+        .execute(&mut *db)
+        .await?;
+    }
+    let task = Message::from("Fix it").delegated();
+    for (run, seq, event) in [
+        ("worker", 1, &task),
+        ("taken over", 1, &task),
+        ("taken over", 2, &Event::user("Let me see")),
+    ] {
+        sqlx::query("INSERT INTO events (run_id, seq, body) VALUES (?, ?, ?)")
+            .bind(run)
+            .bind(seq)
+            .bind(serde_json::to_string(event)?)
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO project_reviews (run_id, user_seq, call_id) VALUES ('lead-a', 1, 'c')",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::migrate!().run(&mut *db).await?;
+    for (id, title, project) in [
+        ("lead-a", "web", Some("a")),
+        ("lead-b", "Shop", Some("b")),
+        ("lead-c", "My own name", Some("c")),
+        ("worker", "Project conversation", None),
+        ("taken over", "Fix it", None),
+    ] {
+        let run = find(&mut db, id).await?;
+        assert_eq!((&*run.title, run.project.as_deref()), (title, project));
+        assert_eq!(run.delegated, id == "worker");
+    }
+    // One reviewed before can't be again, but the same message can have more.
+    let review = "INSERT INTO project_reviews (run_id, user_seq, call_id) VALUES ('lead-a', 1, ?)";
+    assert!(
+        sqlx::query(review)
+            .bind("c")
+            .execute(&mut *db)
+            .await
+            .is_err()
+    );
+    sqlx::query(review).bind("d").execute(&mut *db).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_from_before_keeps_its_folder_and_can_have_more() -> Result<()> {
+    let mut db = from_before(26).await?;
     let notes = Notes {
         brief: "Keep old links.".into(),
         ..Notes::default()
@@ -944,7 +1101,7 @@ async fn a_project_from_before_keeps_its_folder_and_can_have_more() -> Result<()
         .bind("/work/web")
         .execute(&mut *db)
         .await?;
-    all.run(&mut *db).await?;
+    sqlx::migrate!().run(&mut *db).await?;
     let mut project = Project {
         id: Some("old".into()),
         workspaces: vec![here("/work/web".into())],
@@ -959,5 +1116,23 @@ async fn a_project_from_before_keeps_its_folder_and_can_have_more() -> Result<()
         .await?;
     project.workspaces.push(here("/work/api".into()));
     assert_eq!(by_id(&mut db, "old").await?, project);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_slack_from_before_stays_that_of_all_other_runs() -> Result<()> {
+    let mut db = from_before(29).await?;
+    let status = r#"{"version":3,"config":{"owner":"U1"}}"#;
+    sqlx::query("UPDATE slack_settings SET installation='here', credential='slack:1', status=?")
+        .bind(status)
+        .execute(&mut *db)
+        .await?;
+    sqlx::migrate!().run(&mut *db).await?;
+    let kept: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT * FROM slack_connections")
+            .fetch_all(&mut *db)
+            .await?;
+    let as_before = ["", "here", "slack:1", status].map(String::from).into();
+    assert_eq!(kept, [as_before]);
     Ok(())
 }

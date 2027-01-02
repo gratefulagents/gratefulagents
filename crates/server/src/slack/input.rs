@@ -58,13 +58,17 @@ impl Slack<'_> {
         } else {
             "Use `repo=team/api` or `branch=main` to choose a checkout. Use `!changes` to review changes or `!link RUN_ID` in a DM to connect a run."
         };
-        format!(
+        let mut help = format!(
             "Send a task, then reply in its thread to steer the run. {start}\n\
              • `!status` · `!stop` · `!aside` keeps a note out of the run.\n\
              • `!new model=opus effort=high Fix the flaky test` starts fresh.\n\
              • In a DM: `!models`, `!runs`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n\
              • In Home, steer a run or start another. Permission requests go privately to the owner."
-        )
+        );
+        if let Some(project) = self.kit_project() {
+            help.push_str(&format!("\n• {}", project.hint()));
+        }
+        help
     }
 
     async fn slash(&self, payload: &Value, ack: &mut Value) -> Result<bool> {
@@ -175,12 +179,15 @@ impl Slack<'_> {
             app_id: &self.app_id,
             bot_id: &self.bot_id,
         };
-        if let Some(delivery) = admission
+        if let Some(mut delivery) = admission
             .event(payload, |channel, thread, lane| {
                 self.route(channel, thread, lane)
             })
             .await?
         {
+            if self.for_lead(&delivery.body).await? {
+                delivery.lane = self.lead_lane();
+            }
             self.enqueue(&delivery.key, &delivery.lane, &delivery.body)
                 .await?;
         }
@@ -335,14 +342,29 @@ impl Slack<'_> {
         Ok(())
     }
 
+    /// Show that a message arrived.
+    async fn seen(&self, channel: &str, ts: &str) {
+        let eyes = json!({"channel":channel,"timestamp":ts,"name":"eyes"});
+        let _ = self.web.call("reactions.add", eyes).await;
+    }
+
     async fn incoming(&self, id: i64, event: &Value) -> Result<()> {
         let channel = field(event, "channel");
         let user = field(event, "user");
         let ts = field(event, "ts");
         let thread = root(event);
-        let link = self.conversation(channel, thread).await?;
-        let code = link.as_ref().is_some_and(Link::code);
         let direct = channel == self.im;
+        let mut link = self.conversation(channel, thread).await?;
+        // A thread with a project's conversation stays one.
+        let spoken = match &link {
+            None if direct => self.spoken(thread).await?,
+            _ => None,
+        };
+        let with_lead = spoken.is_some() && spoken == self.project_id();
+        if with_lead {
+            link = self.lead_in(thread).await?;
+        }
+        let code = link.as_ref().is_some_and(Link::code);
         if code {
             if !self.code || user != self.owner {
                 return Ok(());
@@ -432,24 +454,63 @@ impl Slack<'_> {
                     .dm("One run per Code channel. Start another with !code in a DM.")
                     .await;
             }
-            "!models" | "!link" | "!runs" | "!read" | "!search" if !direct => {
+            "!models" | "!link" | "!runs" | "!read" | "!search" | "!project" if !direct => {
                 return self
                     .dm("Use that command in a private DM with gratefulagents.")
                     .await;
             }
+            "!project" if self.project.is_none() => {
+                return self
+                    .dm("This Slack isn’t for one project. Change what it’s used for in Slack settings in the app.")
+                    .await;
+            }
             _ => (),
+        }
+        if spoken.is_some() && !with_lead {
+            return reply(input::WITH_ANOTHER).await;
         }
         if super::sensitive(&text) {
             return self.dm("That message may contain credentials. Remove them and try again. If they were real, rotate them.").await;
         }
         let fresh = matches!(cmd, "!new" | "!code");
+        let has_files = event["files"]
+            .as_array()
+            .is_some_and(|files| !files.is_empty());
+        let lead = match &link {
+            Some(link) => self.lead().await? == Some(link.run_id),
+            None => with_lead,
+        };
+        let named = cmd == "!project";
+        if fresh && lead {
+            return reply(input::WITH_CONVERSATION).await;
+        }
+        if named && !lead && link.is_some() {
+            return reply(input::WITH_RUN).await;
+        }
+        let open = direct && link.is_none() && draft.is_none() && !fresh;
+        if named || lead || (open && self.config.conversation) {
+            // It chooses where and how the runs it starts work by itself.
+            let task = if named { rest } else { &text };
+            if task.is_empty() && !has_files {
+                return self.dm(&self.help()).await;
+            }
+            self.seen(channel, ts).await;
+            let since = link
+                .as_ref()
+                .map(|link| link.last_message.as_deref().unwrap_or(ts));
+            let message = match cmd {
+                "!read" => match read::request(&self.web, &self.channels, task).await {
+                    Ok(message) => message,
+                    Err(why) => return self.dm(why).await,
+                },
+                _ => context::message(&self.web, event, task, since).await,
+            };
+            return self.tell(id, thread, ts, message).await;
+        }
         let params = match options(if fresh { rest } else { &text }) {
             Ok(params) => params,
             Err(why) => return self.dm(why).await,
         };
-        let has_files = event["files"]
-            .as_array()
-            .is_some_and(|files| !files.is_empty());
         if params.task.is_empty() && draft.is_some() {
             return reply(question::REPLY).await;
         }
@@ -466,9 +527,12 @@ impl Slack<'_> {
         }
         let (repo, branch) = if self.repos.is_empty() {
             if params.repo.is_some() || params.branch.is_some() {
-                return self.dm("No repository is attached. Leave out repo= and branch= and ask me to clone the repository in your task.").await;
+                return self.dm(match self.project {
+                    Some(_) => "This project has no GitHub repository. Leave out repo= and branch= or add one to the project.",
+                    None => "No repository is attached. Leave out repo= and branch= and ask me to clone the repository in your task.",
+                }).await;
             }
-            ("", "")
+            ("", String::new())
         } else {
             let repo = params.repo.or_else(|| self.repo_for(channel));
             let Some(repo) = repo.and_then(|name| self.repo(name)) else {
@@ -476,7 +540,8 @@ impl Slack<'_> {
                     .dm("I don’t recognize that repository. Use its full owner/name from Home.")
                     .await;
             };
-            (repo, params.branch.unwrap_or(&self.branch))
+            let named = params.branch.map(str::to_owned);
+            (repo, named.unwrap_or_else(|| self.branch_of(repo)))
         };
         if let Some(link) = &link {
             let run = self.server.run(&link.run_id.to_string()).await?;
@@ -498,7 +563,7 @@ impl Slack<'_> {
                 return self.dm("A teammate tried to choose a model or reasoning effort. Only the owner can do that.").await;
             }
             return self
-                .propose(id, event, link.as_ref(), &params.task, repo, branch, fresh)
+                .propose(id, event, link.as_ref(), &params.task, repo, &branch, fresh)
                 .await;
         }
         let choice = if params.overrides() {
@@ -521,13 +586,7 @@ impl Slack<'_> {
         } else {
             None
         };
-        let _ = self
-            .web
-            .call(
-                "reactions.add",
-                json!({"channel":channel,"timestamp":ts,"name":"eyes"}),
-            )
-            .await;
+        self.seen(channel, ts).await;
         let message = if let Some((_, source)) = &draft {
             question::message(&self.web, event, &params.task, source).await
         } else if cmd == "!read" {
@@ -574,7 +633,7 @@ impl Slack<'_> {
                     requester: user,
                     ts: Some(ts),
                     repo,
-                    branch,
+                    branch: &branch,
                     choice,
                     message,
                 },
@@ -612,17 +671,22 @@ impl Slack<'_> {
     /// Check a run already linked to this installation. Adding a repository
     /// later doesn't change a thread that started without one.
     pub(super) fn permitted(&self, run: &api::Run) -> bool {
-        if run.coordinator {
-            return false;
-        }
         if [&run.title, &run.branch, &run.model]
             .iter()
             .any(|text| super::sensitive(text))
         {
             return false;
         }
+        let own = self.project_id().map(|id| id.to_string());
+        let ours = run.project == own;
+        if run.coordinator {
+            // Only its project's own Slack lets the owner speak to it.
+            return ours && own.is_some();
+        }
         if run.repo.is_empty() {
-            return run.branch.is_empty();
+            // Having been this Slack's while it was for another project is
+            // not enough.
+            return run.branch.is_empty() && (ours || own.is_none());
         }
         let url = api::repository(&run.repo);
         self.repos
@@ -668,6 +732,11 @@ impl Slack<'_> {
         new.id = run.to_string();
         new.effort = effort;
         new.images = message.request.images;
+        // Its repository says so otherwise.
+        new.project = self
+            .project_id()
+            .filter(|_| repo.is_empty())
+            .map(|id| id.to_string());
         let mut tx = self.claim(id).await?;
         if let Some(question) = question {
             let taken = sqlx::query(
@@ -700,8 +769,8 @@ impl Slack<'_> {
         runs::create_in(&mut tx, new.checked()?, message.background).await?;
         sqlx::query("UPDATE slack_runs SET current_run=FALSE WHERE team=$1 AND bot=$2 AND owner=$3 AND channel=$4 AND thread=$5 AND current_run")
             .bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(channel).bind(thread).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,channel,thread,requester,last_message) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(run).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(channel).bind(thread).bind(requester).bind(ts).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,channel,thread,requester,last_message,project) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(run).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(channel).bind(thread).bind(requester).bind(ts).bind(self.project_id()).execute(&mut *tx).await?;
         runs::commit(tx).await?;
         Ok(())
     }

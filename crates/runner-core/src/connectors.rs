@@ -3,7 +3,9 @@
 //! their browser with nothing to register or type first. A service that wants
 //! a key or an app of ours is not here; the user can still add it as a server.
 
-use crate::mcp::Server;
+use anyhow::Result;
+
+use crate::mcp::{Server, check_name, site};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Connector {
@@ -22,9 +24,26 @@ impl Connector {
         Server::url(self.url)
     }
 
-    /// Whether `server` is this one, whatever the user calls it.
+    /// The same for another account of the user's, which they call `account`:
+    /// a server of its own, after what that is called in the settings.
+    pub fn account(&self, account: &str) -> Result<(String, Server)> {
+        let name = format!("{}-{account}", self.name);
+        check_name(&name)?;
+        Ok((name, Server::url(format!("{}#{account}", self.url))))
+    }
+
+    /// Whether `server` is this one, whatever the user calls it and whichever
+    /// account it is for.
     pub fn is(&self, server: &Server) -> bool {
-        server.url.as_deref() == Some(self.url)
+        server.url.as_deref().map(site) == Some(self.url)
+    }
+
+    /// What the user knows `server`, which is this one, by.
+    pub fn title_of(&self, server: &Server) -> String {
+        match server.account() {
+            Some(account) => format!("{} ({account})", self.title),
+            None => self.title.to_owned(),
+        }
     }
 }
 
@@ -97,5 +116,20 @@ mod tests {
             assert_eq!(of(&connector.server()), Some(connector));
         }
         assert_eq!(of(&Server::url("https://example.com/mcp")), None);
+    }
+
+    #[test]
+    fn each_account_is_a_server_of_its_own() {
+        let linear = named("linear").unwrap();
+        let (name, server) = linear.account("acme-2").unwrap();
+        assert_eq!(name, "linear-acme-2");
+        assert_ne!(server, linear.server());
+        assert_eq!(of(&server), Some(linear));
+        assert_eq!(linear.title_of(&server), "Linear (acme-2)");
+        assert_eq!(linear.title_of(&linear.server()), "Linear");
+        assert_eq!(mcp::site(server.url.as_deref().unwrap()), linear.url);
+        for bad in ["", "a b", "a#b", "a--b"] {
+            assert!(linear.account(bad).is_err(), "{bad}");
+        }
     }
 }

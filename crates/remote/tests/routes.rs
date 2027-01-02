@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use common::browser::{Browser, PAGE};
 use common::{Did, Memory, call, model, reply, run, shell};
 use remote::{
-    Automation, Commit, Decision, Folder, Models, NewRun, Place as _, Project, Run, Shipping,
+    Automation, Commit, Decision, Folder, Models, NewRun, Pin, Place as _, Project, Run, Shipping,
     ToPush,
 };
 use reqwest::header::HeaderValue;
@@ -712,7 +712,10 @@ async fn projects_and_automations_are_there_to_look_at_and_to_run() {
             text: "No floats".into(),
             run: Some("a".into()),
         }],
-        pins: vec!["docs/plan.md".into()],
+        pins: vec![Pin {
+            to: "docs/plan.md".into(),
+            name: Some("The plan".into()),
+        }],
     };
     let id = "0198c0de-0000-7000-8000-000000000001";
     let automation = Automation {
@@ -726,6 +729,7 @@ async fn projects_and_automations_are_there_to_look_at_and_to_run() {
         model: "gpt-test".into(),
         effort: None,
         next_at: Some(1_800_000_000_000),
+        rests: false,
         problem: None,
         recent: vec![Occurrence {
             run: "a".into(),
@@ -741,7 +745,8 @@ async fn projects_and_automations_are_there_to_look_at_and_to_run() {
         projects["projects"][0],
         json!({"id": "p", "name": "Calculator", "folders": ["~/calculator"], "runs": ["a"],
                "coordinator": "c", "brief": "It adds.",
-               "decisions": [{"text": "No floats", "run": "a"}], "pins": ["docs/plan.md"]})
+               "decisions": [{"text": "No floats", "run": "a"}],
+               "pins": [{"to": "docs/plan.md", "name": "The plan"}]})
     );
     let automations = read(phone.get("/remote/automations").await).await;
     let shown = &automations["automations"][0];
@@ -847,6 +852,7 @@ async fn a_run_starts_once_even_if_its_phone_goes_away() {
         let new = NewRun {
             id: id.into(),
             folder: folder.map(Into::into),
+            project: None,
             copy: folder.is_some(),
             model: "claude-test".into(),
             effort: None,
@@ -872,6 +878,15 @@ async fn a_run_starts_once_even_if_its_phone_goes_away() {
     let plain = phone.post("/remote/runs", new("c", None)).await;
     assert_eq!(plain.status(), StatusCode::OK);
     assert_eq!(did.recv().await, started("c", None));
+
+    let mut of_project = new("d", None);
+    of_project["project"] = json!("p");
+    let of_project = phone.post("/remote/runs", of_project).await;
+    assert_eq!(of_project.status(), StatusCode::OK);
+    let Some((_, Did::Start(new))) = did.recv().await else {
+        panic!("nothing was started");
+    };
+    assert_eq!((new.folder, new.project), (None, Some("p".into())));
 }
 
 #[tokio::test]

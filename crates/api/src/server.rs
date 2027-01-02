@@ -18,7 +18,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::{self, About, Look};
 use runner_core::picture::Picture;
-use runner_core::project::{Listing, Organize, Project, Workspace};
+use runner_core::project::{Listing, Organize, Project};
 use runner_core::{Provider, RejectedToken};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -39,6 +39,8 @@ use crate::{
 /// What a server says to a route, or a method on one, that it does not have.
 pub(crate) const NO_ROUTE: &str = "There is no such route.";
 pub(crate) const NO_METHOD: &str = "That route does not take this method.";
+/// The start of what it says to a body it can't read.
+pub(crate) const NO_FORM: &str = "The request is not in the expected form";
 
 /// Servers without Slack support answer just as older servers do.
 async fn no_slack<T>() -> Result<T> {
@@ -108,13 +110,15 @@ pub trait Server: Send + Sync + 'static {
     /// Forget the GitHub token. Does nothing if there is none.
     fn delete_github(&self) -> impl Future<Output = Result<()>> + Send;
 
-    /// The Slack settings, never the tokens.
-    fn slack(&self) -> impl Future<Output = Result<slack::Status>> + Send {
+    /// The Slack settings, never the tokens: those of the project's own Slack
+    /// or, without one, of the Slack for all other runs.
+    fn slack(&self, _project: Option<&str>) -> impl Future<Output = Result<slack::Status>> + Send {
         no_slack()
     }
     /// Check the tokens and owner without saving anything.
     fn check_slack(
         &self,
+        _project: Option<&str>,
         _probe: slack::Probe,
     ) -> impl Future<Output = Result<slack::Check>> + Send {
         no_slack()
@@ -122,12 +126,29 @@ pub trait Server: Send + Sync + 'static {
     /// Save the settings and token changes if the version still matches.
     fn save_slack(
         &self,
+        _project: Option<&str>,
         _update: slack::Update,
     ) -> impl Future<Output = Result<slack::Status>> + Send {
         no_slack()
     }
     /// Forget the settings and tokens if the version still matches.
-    fn delete_slack(&self, _version: i64) -> impl Future<Output = Result<slack::Status>> + Send {
+    fn delete_slack(
+        &self,
+        _project: Option<&str>,
+        _version: i64,
+    ) -> impl Future<Output = Result<slack::Status>> + Send {
+        no_slack()
+    }
+    /// Every Slack that is set up, the one for all other runs first.
+    fn slack_connections(&self) -> impl Future<Output = Result<Vec<slack::Connection>>> + Send {
+        no_slack()
+    }
+    /// Use a Slack for something else if the version still matches and there
+    /// is none for that yet.
+    fn move_slack(
+        &self,
+        _change: slack::Move,
+    ) -> impl Future<Output = Result<slack::Status>> + Send {
         no_slack()
     }
 
@@ -164,7 +185,8 @@ pub trait Server: Send + Sync + 'static {
         change: automation::Change,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// Only a run with a repository identifies a project.
+    /// That of a run by the project it was started for, or else by its
+    /// repository. One with neither is in none.
     fn project(&self, run: &str) -> impl Future<Output = Result<Project>> + Send;
     fn save_project(
         &self,
@@ -173,7 +195,8 @@ pub trait Server: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Project>> + Send;
     /// Start a new project conversation, never promote an existing run.
     fn create_coordinator(&self, new: NewRun) -> impl Future<Output = Result<Run>> + Send;
-    /// The same if, in the same step, the repository is in `project`.
+    /// The same for `project`, which may have no repository. If the run names
+    /// one, that has to be in the project in the same step.
     fn create_project_coordinator(
         &self,
         project: &str,
@@ -273,14 +296,10 @@ pub trait Server: Send + Sync + 'static {
     fn load(&self, runner: &Runner) -> impl Future<Output = Result<Loaded>> + Send;
     /// The run that `runner` is in charge of.
     fn leads(&self, runner: &Runner) -> impl Future<Output = Result<Run>> + Send;
-    /// Candidates for looking back, before [`project::look_back`] matches
-    /// the repository, with those of the project if `run` is its
-    /// conversation. Leave out runs linked to Slack, and return none for a
-    /// linked caller.
-    fn for_look_back(
-        &self,
-        run: &str,
-    ) -> impl Future<Output = Result<(Vec<Workspace>, Vec<Run>)>> + Send;
+    /// The project of `run` and the candidates for looking back, before
+    /// [`project::look_back`] picks those it may see. Leave out runs of a
+    /// Slack other than the project's own, and return none if `run` is one.
+    fn for_look_back(&self, run: &str) -> impl Future<Output = Result<(Project, Vec<Run>)>> + Send;
     /// Check the user's approval and make the change once, in the same step.
     fn project_action(
         &self,
@@ -457,6 +476,17 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         )
         .route(routes::SLACK_CHECK, post(check_slack::<S>))
         .route(
+            routes::SLACK_CONNECTIONS,
+            get(slack_connections::<S>).post(move_slack::<S>),
+        )
+        .route(
+            routes::PROJECT_SLACK,
+            get(slack::<S>)
+                .put(save_slack::<S>)
+                .delete(delete_slack::<S>),
+        )
+        .route(routes::PROJECT_SLACK_CHECK, post(check_slack::<S>))
+        .route(
             routes::AUTOMATIONS,
             get(automations::<S>).post(change_automation::<S>),
         )
@@ -475,6 +505,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
             routes::PROJECT_COORDINATORS,
             post(create_project_coordinator::<S>),
         )
+        .route(routes::PROJECT_RUNS, post(create_project_run::<S>))
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
         .route(
             routes::RUN,
@@ -623,32 +654,53 @@ async fn delete_github<S: Server>(State(server): Shared<S>, _: User) -> Result<R
     Ok(ok(&Empty {}))
 }
 
-async fn slack<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
-    Ok(ok(&server.slack().await?))
+async fn slack<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    InProject(project): InProject,
+) -> Result<Response> {
+    Ok(ok(&server.slack(project.as_deref()).await?))
 }
 
 async fn check_slack<S: Server>(
     State(server): Shared<S>,
     _: User,
+    InProject(project): InProject,
     Json(probe): Json<slack::Probe>,
 ) -> Result<Response> {
-    Ok(ok(&server.check_slack(probe).await?))
+    Ok(ok(&server.check_slack(project.as_deref(), probe).await?))
 }
 
 async fn save_slack<S: Server>(
     State(server): Shared<S>,
     _: User,
+    InProject(project): InProject,
     Json(update): Json<slack::Update>,
 ) -> Result<Response> {
-    Ok(ok(&server.save_slack(update).await?))
+    Ok(ok(&server.save_slack(project.as_deref(), update).await?))
 }
 
 async fn delete_slack<S: Server>(
     State(server): Shared<S>,
     _: User,
+    InProject(project): InProject,
     Version(version): Version,
 ) -> Result<Response> {
-    Ok(ok(&server.delete_slack(version).await?))
+    Ok(ok(&server
+        .delete_slack(project.as_deref(), version)
+        .await?))
+}
+
+async fn slack_connections<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.slack_connections().await?))
+}
+
+async fn move_slack<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(change): Json<slack::Move>,
+) -> Result<Response> {
+    Ok(ok(&server.move_slack(change).await?))
 }
 
 async fn automations<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
@@ -737,6 +789,16 @@ async fn create_run<S: Server>(
     _: User,
     Json(new): Json<NewRun>,
 ) -> Result<Response> {
+    Ok(ok(&server.create_run(new.checked()?).await?))
+}
+
+async fn create_project_run<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    ProjectId(id): ProjectId,
+    Json(mut new): Json<NewRun>,
+) -> Result<Response> {
+    new.project = Some(id);
     Ok(ok(&server.create_run(new.checked()?).await?))
 }
 
@@ -964,15 +1026,15 @@ async fn look_back<S: Server>(
     Json(look): Json<Look>,
 ) -> Result<Response> {
     let own = server.leads(&runner).await.map_err(deleted)?;
-    let (members, runs) = server.for_look_back(&own.id).await?;
+    let (project, runs) = server.for_look_back(&own.id).await?;
     let others: Vec<About> = runs
         .into_iter()
         .filter_map(|run| {
             Some(About {
-                title: project::look_back(&own, &members, &run)?,
+                title: project::look_back(&own, &project, &run)?,
                 id: run.id,
                 status: if run.asks.is_some() || run.status == Status::Asking {
-                    "needs your answer".into()
+                    "needs the user’s answer".into()
                 } else {
                     format!("{:?}", run.status).to_lowercase()
                 },
@@ -1319,6 +1381,20 @@ impl<S: Send + Sync> FromRequestParts<S> for ProjectId {
     }
 }
 
+/// The project of a route that is also there without one.
+struct InProject(Option<String>);
+
+impl<S: Send + Sync> FromRequestParts<S> for InProject {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        // An id it can't read must not pass for none.
+        let found = Path::<HashMap<String, String>>::from_request_parts(parts, state).await;
+        let Path(mut found) = found.map_err(|_| unnamed("project"))?;
+        Ok(Self(found.remove("project")))
+    }
+}
+
 struct ServerName(String);
 
 impl<S: Send + Sync> FromRequestParts<S> for ServerName {
@@ -1374,12 +1450,14 @@ impl<S: Send + Sync> FromRequestParts<S> for ImageId {
 async fn named(parts: &mut Parts, state: &(impl Send + Sync), name: &str) -> Result<String> {
     let found = Path::<HashMap<String, String>>::from_request_parts(parts, state).await;
     let found = found.ok().and_then(|Path(mut parts)| parts.remove(name));
-    found.ok_or_else(|| {
-        Error::new(
-            Code::BadRequest,
-            format!("The route needs the {name}'s id."),
-        )
-    })
+    found.ok_or_else(|| unnamed(name))
+}
+
+fn unnamed(name: &str) -> Error {
+    Error::new(
+        Code::BadRequest,
+        format!("The route needs the {name}'s id."),
+    )
 }
 
 /// The event number in `?after=`, or 0.
@@ -1430,11 +1508,8 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
             .await
             .map_err(|_| Error::new(Code::BadRequest, "The request body could not be read."))?;
         serde_json::from_slice(&body).map(Self).map_err(|error| {
-            let message = format!(
-                "The request is not in the expected form, at line {} column {}.",
-                error.line(),
-                error.column()
-            );
+            let (line, column) = (error.line(), error.column());
+            let message = format!("{NO_FORM}, at line {line} column {column}.");
             Error::new(Code::BadRequest, message)
         })
     }

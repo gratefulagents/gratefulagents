@@ -21,6 +21,7 @@ use runner_core::mcp::Status;
 use runner_core::model::is_web;
 use runner_core::picture::Picture;
 use runner_core::plan;
+use runner_core::project;
 use runner_core::words::{self, folds, heading};
 use service::Update;
 
@@ -53,8 +54,11 @@ pub struct Transcript {
     runs: Runs,
     /// Where the run works, as shown.
     pub place: SharedString,
-    /// Whether that is in no project, so nothing can be allowed there for good.
+    /// Whether that is no folder or repository of the user's, so nothing can be
+    /// allowed there for good.
     pub plain: bool,
+    /// Whether what it says can be kept as a decision of a project.
+    pub in_project: bool,
     /// The number of the last event shown.
     pub(crate) after: i64,
     /// Whether all that was saved before it was opened has come, so that what
@@ -113,6 +117,9 @@ pub struct Transcript {
     /// them that run now, each in a line, as the list of runs has them.
     pub commands: Commands,
     pub left: Vec<String>,
+    /// What the other runs are called that a project's conversation asks
+    /// about, by their ids.
+    pub titles: HashMap<String, SharedString>,
     /// Whether the agent's turn is over, and nothing but subagents saved
     /// since.
     rested: bool,
@@ -294,6 +301,7 @@ impl Transcript {
             runs: runs.clone(),
             place,
             plain: false,
+            in_project: false,
             after: 0,
             caught_up: false,
             loading: false,
@@ -322,6 +330,7 @@ impl Transcript {
             pulls: Pulls::default(),
             commands: Commands::default(),
             left: Vec::new(),
+            titles: HashMap::new(),
             rested: false,
             plan: None,
             plan_turn: 0,
@@ -675,8 +684,16 @@ impl Transcript {
                 let ended = Tool::ended(self.after, &command, status, &how, &text);
                 self.push(Row::Tool(Box::new(ended)), cx);
             }
+            Event::Reported {
+                text,
+                run: Some(run),
+                ..
+            } => {
+                let told = Tool::reported(self.after, &run, &text);
+                self.push(Row::Tool(Box::new(told)), cx);
+            }
             // The user saw that end in the subagent's own work.
-            Event::Reported { .. } => {}
+            Event::Reported { run: None, .. } => {}
         }
     }
 
@@ -1041,8 +1058,7 @@ impl Transcript {
             .map(|(at, row)| match row {
                 // Subagents asked for in a row are summed up by themselves.
                 Row::Tool(_) if self.helps(at) => None,
-                // A page is always there to open.
-                Row::Tool(tool) if tool.html.is_some() => None,
+                Row::Tool(tool) if tool.stays() => None,
                 Row::Tool(tool) => Some(tool.is_quiet()),
                 // Summed up with the calls it led to, once it is whole.
                 Row::Thought(_) if self.thinking == Some(at) => Some(false),
@@ -1131,7 +1147,9 @@ impl Transcript {
                 }
                 Some(question) => {
                     let (place, plain, aside) = (&self.place, self.plain, self.aside);
-                    question::question(tool, question, place, plain, aside, cx)
+                    let about = project::asks_about(&tool.call.name, &question.scope);
+                    let title = about.and_then(|run| self.titles.get(run));
+                    question::question(tool, question, place, plain, title, aside, cx)
                 }
                 None => {
                     let id = &tool.call.id;
@@ -1222,7 +1240,7 @@ impl Transcript {
                         div().bg(theme::well(cx)).child(copy)
                     }),
             );
-        if self.plain || self.of.is_some() || self.aside || writing {
+        if !self.in_project || self.of.is_some() || self.aside || writing {
             return row.into_any_element();
         }
         const SAVE: &str = "Save as project decision…";

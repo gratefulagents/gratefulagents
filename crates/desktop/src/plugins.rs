@@ -31,6 +31,7 @@ use crate::cloud::Cloud;
 use crate::settings;
 use crate::theme::{self, Spinner};
 
+mod accounts;
 mod discover;
 
 /// The room a row's logo takes, before its words.
@@ -117,6 +118,7 @@ pub struct PluginsPage {
     trusting: Option<String>,
     /// The server or service being signed in to, and the page to do it on.
     signing_in: Option<(String, Option<String>, Task<()>)>,
+    another: Option<accounts::Another>,
     /// The user's skills, and the project's.
     skills: Vec<Installed>,
     project_skills: Vec<Installed>,
@@ -199,6 +201,7 @@ impl PluginsPage {
             open: HashSet::new(),
             trusting: None,
             signing_in: None,
+            another: None,
             skills: Vec::new(),
             project_skills: Vec::new(),
             discover: discover::Discover::default(),
@@ -654,7 +657,7 @@ impl PluginsPage {
         let id = |what: &str| SharedString::from(format!("{what}-{}-{name}", project as u8));
         // A project's server is never shown as the service it claims to be.
         let connector = connectors::of(server).filter(|_| !project);
-        let title = connector.map_or_else(|| visible(name), |one| one.title.to_owned());
+        let title = connector.map_or_else(|| visible(name), |one| one.title_of(server));
         let tile = match connector {
             Some(connector) => logo_tile(connector, cx),
             None if server.command.is_some() => icon_tile(Extra::SquareTerminal, cx),
@@ -760,9 +763,9 @@ impl PluginsPage {
                 .accessibility_label(format!("More for {title}"))
                 .tooltip("More")
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                    let (again, gone) = (page.clone(), page.clone());
+                    let (again, gone, more) = (page.clone(), page.clone(), page.clone());
                     let (name, server, ask) = (name.clone(), server.clone(), ask.clone());
-                    let removed = name.clone();
+                    let (removed, beside) = (name.clone(), name.clone());
                     menu.when(signed_in, |menu| {
                         menu.item(
                             PopupMenuItem::new("Sign in again").on_click(move |_, _, cx| {
@@ -772,6 +775,16 @@ impl PluginsPage {
                                     .ok();
                             }),
                         )
+                    })
+                    .when_some(connector, |menu, connector| {
+                        let another = PopupMenuItem::new("Connect another account…");
+                        menu.item(another.on_click(move |_, window, cx| {
+                            let beside = beside.clone();
+                            more.update(cx, |this, cx| {
+                                this.ask_account(connector, beside, window, cx)
+                            })
+                            .ok();
+                        }))
                         .separator()
                     })
                     .item(
@@ -811,9 +824,13 @@ impl PluginsPage {
                 }
                 cx.notify();
             }));
-        let below = match self.trusting.as_ref() == Some(name) && project {
-            true => Some(self.render_trust(name, server, cx)),
-            false => open.then(|| self.details(entry, status.as_ref(), cloud, cx)),
+        let another = self.render_account(name, cx).filter(|_| !project);
+        let below = match another {
+            _ if self.trusting.as_ref() == Some(name) && project => {
+                Some(self.render_trust(name, server, cx))
+            }
+            Some(another) => Some(another),
+            None => open.then(|| self.details(entry, status.as_ref(), cloud, cx)),
         };
         v_flex()
             .child(settings::opens(row, press))

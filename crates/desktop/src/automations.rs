@@ -22,6 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
+use runner_core::project::Listing;
 use service::Status;
 
 use crate::app::{App as Main, folder_name};
@@ -38,15 +39,26 @@ struct Example {
     about: &'static str,
     prompt: &'static str,
     cron: &'static str,
+    /// For a project's conversation, not for a run of its own.
+    conversation: bool,
 }
 
-const EXAMPLES: [Example; 3] = [
+const EXAMPLES: [Example; 4] = [
+    Example {
+        icon: Extra::MessagesSquare,
+        name: "Morning check-in",
+        about: "What finished, what is stuck and what to do first",
+        prompt: "Look at what this project’s runs did since yesterday. Tell me what finished, what is stuck and what needs my answer, then suggest what comes first. Don’t start anything.",
+        cron: "0 9 * * 1-5",
+        conversation: true,
+    },
     Example {
         icon: Extra::GitCompare,
         name: "Morning change review",
         about: "What changed in the last day, and what that may have broken",
         prompt: "Review the last 24 hours of commits. Summarize what changed, then flag likely regressions with file and line references. Don’t change any files.",
         cron: "0 9 * * 1-5",
+        conversation: false,
     },
     Example {
         icon: Extra::FlaskConical,
@@ -54,6 +66,7 @@ const EXAMPLES: [Example; 3] = [
         about: "Every test that fails, with the likely cause and a small fix",
         prompt: "Run the project’s test suite. For each failure, report the exact command, the likely cause and the smallest fix. Don’t edit the project.",
         cron: "0 2 * * *",
+        conversation: false,
     },
     Example {
         icon: Extra::BookOpen,
@@ -61,6 +74,7 @@ const EXAMPLES: [Example; 3] = [
         about: "A draft of what is new, from the commits of the week",
         prompt: "Draft release notes from the last seven days of commits. Group user-visible changes by feature, fixes and breaking changes. Cite the relevant commits and leave the draft here for review.",
         cron: "0 16 * * 5",
+        conversation: false,
     },
 ];
 
@@ -110,10 +124,18 @@ fn often(spec: &Spec) -> String {
 }
 
 /// Where it runs, at the end of a sentence. What a project has only one of
-/// need not be named in it.
-fn location(target: &Target, named: bool) -> String {
+/// need not be named in it, nor the `project` itself on its own page.
+fn location(target: &Target, named: bool, project: Option<&Listing>) -> String {
     let name = |folder: &str| folder_name(Path::new(folder));
     match target {
+        Target::Project { .. } => match project {
+            Some(project) => format!("in the conversation of {}", project.title()),
+            None => "in the project conversation".into(),
+        },
+        Target::InProject { .. } => match project {
+            Some(project) => format!("in {} without a folder", project.title()),
+            None => "without a folder".into(),
+        },
         Target::Empty => "without a folder".into(),
         Target::Folder { folder } if named => format!("in {}", name(folder)),
         Target::Folder { .. } => "in the folder itself".into(),
@@ -134,20 +156,25 @@ fn location(target: &Target, named: bool) -> String {
     }
 }
 
-/// How a run that an automation started went, and how long ago that was.
-fn went(item: &Occurrence, run: Option<&Listed>) -> String {
-    let at = run.map_or(item.at, |run| run.updated_at);
+/// How a run that an automation started went, and how long ago that was. Of a
+/// `message` to a conversation, which goes on with other things too, it is when
+/// that was sent.
+fn went(item: &Occurrence, run: Option<&Listed>, message: bool) -> String {
+    let at = run
+        .filter(|_| !message)
+        .map_or(item.at, |run| run.updated_at);
     let ago = |how: &str| match sidebar::ago(at, sidebar::now()) {
         ago if ago == "now" => format!("{how} just now"),
         ago => format!("{how} {ago} ago"),
     };
     let Some(run) = run else {
-        return ago("Ran");
+        return ago(if message { "Sent" } else { "Ran" });
     };
     match run.status {
         Status::Asking => "Needs your answer".into(),
         Status::Running if run.asks => "Needs your answer".into(),
         Status::Running => "Working".into(),
+        _ if message => ago("Sent"),
         Status::Done if !run.commands.is_empty() => "Commands running".into(),
         Status::Done => ago("Done"),
         Status::Failed => ago("Failed"),
@@ -155,6 +182,11 @@ fn went(item: &Occurrence, run: Option<&Listed>) -> String {
         Status::Interrupted | Status::Limit => ago("Stopped early"),
         Status::Moved => "Moved".into(),
     }
+}
+
+/// Whether it writes to a project's conversation rather than start runs.
+fn writes(saved: &Automation) -> bool {
+    matches!(saved.spec.target, Target::Project { .. })
 }
 
 /// What can be done with an automation that is not done every day.
@@ -266,6 +298,18 @@ impl Page {
                 .iter()
                 .any(|member| crate::projects::same(member, target))
         })
+    }
+
+    /// The folders or repositories of this page's project, if it is for one.
+    fn members(&self) -> impl Iterator<Item = &Target> {
+        let scope = self.project.iter().flatten();
+        scope.filter(|target| !matches!(target, Target::Project { .. }))
+    }
+
+    /// And its conversation, once it is saved.
+    fn conversation(&self) -> Option<&Target> {
+        let mut scope = self.project.iter().flatten();
+        scope.find(|target| matches!(target, Target::Project { .. }))
     }
 
     /// Whether the form holds something that isn't saved.
@@ -407,9 +451,9 @@ impl Page {
         let app = main.read(cx);
         let spec = saved.map(|s| s.spec.clone()).unwrap_or_else(|| {
             let target = self
-                .project
-                .as_ref()
-                .and_then(|members| members.first())
+                .conversation()
+                .filter(|_| example.is_some_and(|e| e.conversation))
+                .or_else(|| self.project.as_ref()?.first())
                 .cloned()
                 .unwrap_or_else(|| match self.place {
                     Place::Here => app
@@ -449,7 +493,7 @@ impl Page {
             }
         });
         self.reset(window, cx);
-        self.editor = Some(Editor::new(saved, spec, self.place, window, cx));
+        self.editor = Some(Editor::new(saved, spec, self, window, cx));
     }
 
     fn toggle(&mut self, saved: &Automation, window: &mut Window, cx: &mut Context<Self>) {
@@ -461,11 +505,13 @@ impl Page {
     }
 
     fn ask_delete(&mut self, saved: &Automation, window: &mut Window, cx: &mut Context<Self>) {
-        let words = format!(
-            "“{}” will not start again. The runs it started stay in your list.",
-            saved.spec.name
-        );
-        let words = SharedString::from(words);
+        let name = &saved.spec.name;
+        let words = SharedString::from(match writes(saved) {
+            true => format!("“{name}” will not write again. The conversation stays."),
+            false => {
+                format!("“{name}” will not start again. The runs it started stay in your list.")
+            }
+        });
         let (page, change) = (cx.weak_entity(), saved.change(Action::Delete));
         // Where the keys go again after the question.
         self.focus.focus(window, cx);
@@ -486,7 +532,13 @@ impl Page {
     }
 
     fn examples(&self, cx: &Context<Self>) -> Div {
-        let rows = EXAMPLES.iter().enumerate().map(|(at, example)| {
+        let works = self.project.is_none() || self.members().next().is_some();
+        let fits = |example: &Example| match example.conversation {
+            true => self.conversation().is_some(),
+            false => works,
+        };
+        let fitting = EXAMPLES.iter().enumerate().filter(|(_, e)| fits(e));
+        let rows = fitting.map(|(at, example)| {
             let row = settings::row()
                 .child(settings::lane(theme::icon(example.icon, cx).small()))
                 .child(settings::words(example.name, example.about, cx))
@@ -513,10 +565,10 @@ impl Page {
     }
 
     /// When the next run starts, as in a timetable: the time over the day.
-    fn next(&self, saved: &Automation, cx: &App) -> Div {
+    fn next(&self, next: Option<i64>, cx: &App) -> Div {
         let lane = v_flex().self_start().flex_none().w(WHEN);
         let day = |day: String| theme::note(cx).line_height(px(17.)).child(day);
-        let Some((at, now)) = saved.next_at.and_then(here) else {
+        let Some((at, now)) = next.and_then(here) else {
             let paused = h_flex().h(px(22.)).child(theme::icon(Extra::Pause, cx));
             return lane.child(paused).child(day("Paused".into()));
         };
@@ -538,7 +590,11 @@ impl Page {
     fn last(&self, saved: &Automation, app: &Main, cx: &Context<Self>) -> Option<Div> {
         let item = saved.recent.first()?;
         let (id, run) = self.run(item, app);
-        let said = went(item, run);
+        let said = went(item, run, writes(saved));
+        let what = match writes(saved) {
+            true => "the conversation",
+            false => "the last run",
+        };
         let mark = match run {
             Some(run) if run.status == Status::Moved => None,
             Some(run) if run.status == Status::Done && run.commands.is_empty() => {
@@ -551,8 +607,11 @@ impl Page {
         let open = Button::new(SharedString::from(format!("result-{}", item.run)))
             .ghost()
             .small()
-            .accessibility_label(format!("Open the last run of {}. {said}", saved.spec.name))
-            .tooltip("Open this run")
+            .accessibility_label(format!("Open {what} of {}. {said}", saved.spec.name))
+            .tooltip(match writes(saved) {
+                true => "Open the conversation",
+                false => "Open this run",
+            })
             .children(mark)
             .child(
                 theme::note(cx)
@@ -638,7 +697,7 @@ impl Page {
             .on_click(cx.listener(move |this, _, window, cx| this.change(now.clone(), window, cx)));
         let earlier = saved.recent.iter().skip(1).map(|item| {
             let (id, run) = self.run(item, app);
-            (id, went(item, run))
+            (id, went(item, run, writes(saved)))
         });
         let earlier: Vec<_> = earlier.collect();
         let (page, one) = (cx.weak_entity(), saved.clone());
@@ -652,15 +711,28 @@ impl Page {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |it, _, _| {
                 menu(it, &page, &one, &earlier)
             });
-        let named = self.project.as_ref().is_none_or(|all| all.len() > 1);
-        let about = format!("{}, {}", often(spec), location(&spec.target, named));
+        let mut projects = app.projects.at(self.place).iter();
+        let project = projects.find(|project| spec.target.is_in(project));
+        let put_away = project.is_some_and(|project| project.archived);
+        let next = saved.next_at.filter(|_| !put_away);
+        let named = self.project.is_none() || self.members().count() > 1;
+        let place = location(
+            &spec.target,
+            named,
+            project.filter(|_| self.project.is_none()),
+        );
+        let why = match put_away && saved.next_at.is_some() {
+            true => ", paused while its project is archived",
+            false => "",
+        };
+        let about = format!("{}, {place}{why}", often(spec));
         let words = settings::words(spec.name.clone(), about, cx)
             .min_w(px(180.))
-            .when(saved.next_at.is_none(), |words| {
+            .when(next.is_none(), |words| {
                 words.text_color(theme.muted_foreground)
             });
         let parts = settings::row()
-            .child(self.next(saved, cx))
+            .child(self.next(next, cx))
             .child(
                 // Where there is no room beside it, how it went is under it.
                 h_flex()
@@ -718,10 +790,10 @@ impl Page {
     fn overview(&self, app: &Main, cx: &Context<Self>) -> Div {
         let about = match (self.place, self.project.is_some()) {
             (Place::Here, true) => {
-                "Fresh runs in this project, on this Mac, even with the app closed. After sleep, each one catches up once."
+                "Fresh runs in this project, or messages to its conversation, even with the app closed. After sleep, each one catches up once."
             }
             (Place::Cloud, true) => {
-                "Fresh runs in this project, on your server, even when this Mac is off."
+                "Fresh runs in this project, or messages to its conversation, even when this Mac is off."
             }
             (Place::Here, false) => {
                 "Fresh runs on this Mac, even with the app closed. After sleep, each one catches up once."

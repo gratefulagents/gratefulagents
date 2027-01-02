@@ -14,7 +14,7 @@ use runner_core::event::{Answer, Call};
 use runner_core::project;
 use runner_core::rules::{self, Rule};
 use runner_core::tools::visible;
-use runner_core::words::{Reason, quoted};
+use runner_core::words::{self, Reason, quoted};
 
 use crate::patch::{FilePatch, What};
 use crate::setup::Fields;
@@ -190,24 +190,16 @@ pub fn answers(buttons: Div, aside: bool, cx: &App) -> Div {
         .child(h_flex().absolute().inset_0().pt(px(4.)).child(how))
 }
 
-/// How a change to the user's project is asked: its sign, what the text to be
-/// allowed is, and what the button that allows it does.
-fn proposal(name: &str) -> Option<(Extra, &'static str, &'static str)> {
-    Some(match name {
-        project::START => (Extra::GitBranchPlus, "The new run’s task:", "Start run"),
-        project::MESSAGE => (
-            Extra::MessageSquare,
-            "The run, and your message to it:",
-            "Send message",
-        ),
-        project::STOP => (Extra::CircleStop, "The run to stop:", "Stop run"),
-        project::REMEMBER => (
-            Extra::BookmarkPlus,
-            "The decision, as every run here would read it:",
-            "Save decision",
-        ),
-        _ => return None,
-    })
+/// The sign of a change to the user's project.
+fn project_icon(name: &str) -> Extra {
+    match name {
+        project::START => Extra::GitBranchPlus,
+        project::MESSAGE => Extra::MessageSquare,
+        project::STOP => Extra::CircleStop,
+        project::FORGET => Extra::BookmarkMinus,
+        project::BRIEF => Extra::NotebookPen,
+        _ => Extra::BookmarkPlus,
+    }
 }
 
 /// Whether all that `scope` names, file by file, is over the lines of `files`
@@ -225,13 +217,15 @@ fn names_all(files: &[FilePatch], scope: &str) -> bool {
 }
 
 /// A question about anything but the setup, with its answers. `place` is
-/// where the run works, `plain` is for one that is in no project, and `aside`
-/// for one in a pane the user is not in.
+/// where the run works, `plain` is for one that is in no project, `title` is
+/// that of another run it is about, and `aside` is for one in a pane the user
+/// is not in.
 pub fn question(
     tool: &Tool,
     question: &Question,
     place: &SharedString,
     plain: bool,
+    title: Option<&SharedString>,
     aside: bool,
     cx: &Context<Transcript>,
 ) -> AnyElement {
@@ -247,13 +241,13 @@ pub fn question(
     } = Reason::of(call, &question.reason);
     // Command rules stay with the folder or repository, not the whole project.
     let rules = rules::always(call).filter(|_| !plain);
-    let proposal = proposal(&call.name);
-    let icon = Icon::new(match (proposal, is_tool) {
-        (Some((icon, ..)), _) => icon,
+    let proposal = words::proposal(&call.name, title.map(|title| &**title));
+    let icon = Icon::new(match (&proposal, is_tool) {
+        (Some(_), _) => project_icon(&call.name),
         (None, true) => Extra::Plug,
         (None, false) => Extra::ShieldAlert,
     });
-    let allow = proposal.map_or("Allow", |(_, _, does)| does);
+    let allow = proposal.as_ref().map_or("Allow", |(_, does)| *does);
     let always = match &rules {
         _ if runner_core::mcp::parts(&call.name)
             .is_some_and(|(server, _)| runner_core::mcp::slack::personal(server)) =>
@@ -267,7 +261,7 @@ pub fn question(
     let shown = visible(place);
     let files = tool.patched().map_or(1, <[FilePatch]>::len);
     let about = match proposal {
-        Some((_, what, _)) => titled(what, cx),
+        Some((what, _)) => titled(what, cx),
         None if is_tool || place.is_empty() => v_flex().w_full().gap(px(6.)),
         None if is_patch && files == 1 => titled(format!("This file, for a run in {shown}:"), cx),
         None if is_patch => titled(format!("These files, for a run in {shown}:"), cx),
@@ -471,9 +465,7 @@ pub fn window(
 
 #[cfg(test)]
 mod tests {
-    use runner_core::project;
-
-    use super::{Question, names_all, proposal};
+    use super::{Question, names_all};
     use crate::patch;
 
     #[test]
@@ -493,21 +485,5 @@ mod tests {
         assert_eq!(Question::room(px(900.)), px(340.));
         assert_eq!(Question::room(px(450.)), px(200.));
         assert_eq!(Question::room(px(0.)), px(116.));
-    }
-
-    #[test]
-    fn each_project_change_says_what_its_button_does() {
-        for name in [
-            project::START,
-            project::MESSAGE,
-            project::STOP,
-            project::REMEMBER,
-        ] {
-            assert!(project::is_action(name) && proposal(name).is_some());
-        }
-        // Looking changes nothing, so it is never asked this way.
-        for name in [project::LIST, project::READ, "shell"] {
-            assert!(proposal(name).is_none());
-        }
     }
 }

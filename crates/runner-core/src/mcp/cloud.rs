@@ -23,7 +23,7 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::Value;
 use sse_stream::Sse;
 
-use super::{Server, SignInNeeded, expand_from};
+use super::{Server, SignInNeeded, expand_from, site};
 
 /// What signs each request to the server that passes a pod's calls on,
 /// asked anew every time: the pod's own token, which Kubernetes replaces.
@@ -132,7 +132,7 @@ pub async fn refreshed(url: &str, kept: &str, private: bool) -> Result<(String, 
     let credentials = serde_json::from_value(read).context("the sign-in is damaged")?;
     store.save(credentials).await?;
     let guarded = Arc::new(Guarded { private });
-    let mut manager = AuthorizationManager::new_with_oauth_http_client(url, guarded).await?;
+    let mut manager = AuthorizationManager::new_with_oauth_http_client(site(url), guarded).await?;
     manager.set_credential_store(store.clone());
     manager.initialize_from_store().await?;
     let token = match manager.get_access_token().await {

@@ -47,6 +47,12 @@ pub struct Listed {
     pub plain: bool,
     /// A project conversation has no files to review or move.
     pub coordinator: bool,
+    /// The project it was started for. Most are in that of their folder or
+    /// repository instead.
+    pub project: Option<String>,
+    /// Whether its last task came from the project's conversation, which hears
+    /// how it ends.
+    pub delegated: bool,
     /// The folder of a run here. None if the user chose none.
     pub folder: Option<PathBuf>,
     /// The cloud checkout, before shortening the URL for display.
@@ -177,10 +183,24 @@ impl Runs {
         Ok(here(run?.id))
     }
 
+    /// As [`Runs::create_here`] without a folder, in `project`.
+    pub async fn create_in_project(
+        &self,
+        project: &str,
+        message: impl Into<Message>,
+    ) -> Result<RunId> {
+        let defaults = self.service.defaults()?;
+        let model = self.service.available_model(defaults.model());
+        let run = self.service.create_project_run(project, model, message);
+        Ok(here(run.await?.id))
+    }
+
+    /// Start the conversation of `project` or, until that is saved, of the one
+    /// that `folder` is in.
     pub(crate) async fn coordinate_here(
         &self,
         project: Option<&str>,
-        folder: &Path,
+        folder: Option<&Path>,
         model: &str,
         text: &str,
     ) -> Result<String> {
@@ -188,15 +208,13 @@ impl Runs {
             self.service.signed_in(Provider::for_model(model)),
             "Sign in to this provider in Settings or choose another model."
         );
-        let run = match project {
-            Some(id) => {
-                self.service
-                    .create_project_coordinator(id, folder, model, text)
-                    .await?
-            }
-            None => self.service.create_coordinator(folder, model, text).await?,
+        let service = &self.service;
+        let run = match (project, folder) {
+            (Some(id), _) => service.create_project_coordinator(id, model, text).await,
+            (None, Some(folder)) => service.create_coordinator(folder, model, text).await,
+            (None, None) => anyhow::bail!("Choose a project first."),
         };
-        Ok(run.id)
+        Ok(run?.id)
     }
 
     /// Start a run in a separate copy of `folder`, telling how many hundredths
@@ -673,6 +691,9 @@ const NO_SHIPPING: &str = "Runs in the cloud commit and push through their agent
 const NO_UNDO: &str = "Runs in the cloud cannot be undone yet. Take back what you do not want \
                        under Changes, or ask the agent to.";
 
+/// What a run that goes by its project's name is.
+const CONVERSATION: &str = "Project conversation";
+
 /// Whether sending failed without saying if it arrived.
 pub fn lost(error: &anyhow::Error) -> bool {
     error
@@ -699,9 +720,15 @@ fn listed_here(run: &service::Run) -> Listed {
     Listed {
         id: here(run.id.clone()),
         title: run.title.clone(),
-        source: folder.map_or(NO_FOLDER.into(), crate::app::short),
+        source: match folder {
+            _ if run.coordinator => CONVERSATION.into(),
+            Some(folder) => crate::app::short(folder),
+            None => NO_FOLDER.into(),
+        },
         plain: run.plain,
         coordinator: run.coordinator,
+        project: run.project.clone(),
+        delegated: run.delegated,
         folder: folder.map(Path::to_owned),
         repository: None,
         workspace: Some(run.workspace.clone().into()),
@@ -740,13 +767,17 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
     Listed {
         id: in_cloud(run.id.clone()),
         title: run.title.clone(),
-        source: if run.repo.is_empty() {
+        source: if run.coordinator {
+            CONVERSATION.into()
+        } else if run.repo.is_empty() {
             "No repository".into()
         } else {
             format!("{repo} · {}", run.branch)
         },
         plain: run.repo.is_empty(),
         coordinator: run.coordinator,
+        project: run.project.clone(),
+        delegated: run.delegated,
         folder: None,
         repository: (!run.repo.is_empty()).then(|| (run.repo.clone(), run.branch.clone())),
         workspace: None,
@@ -917,12 +948,12 @@ mod tests {
         let runs = Runs::new(service.clone(), cloud);
         let defaults = service.defaults().unwrap();
         assert!(
-            runs.coordinate_here(None, folder.path(), "claude-test", "Plan")
+            runs.coordinate_here(None, Some(folder.path()), "claude-test", "Plan")
                 .await
                 .is_err()
         );
         let id = runs
-            .coordinate_here(None, folder.path(), "gpt-lab", "Plan the release")
+            .coordinate_here(None, Some(folder.path()), "gpt-lab", "Plan the release")
             .await
             .unwrap();
         let run = here(id);

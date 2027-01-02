@@ -236,6 +236,8 @@ pub struct App {
     /// The folders whose runs are not listed, and those with more listed.
     pub(crate) folded: HashSet<SharedString>,
     pub(crate) listed_more: HashMap<SharedString, usize>,
+    /// Whether the archived projects are listed too.
+    pub(crate) show_archived: bool,
     pub(crate) finder: Option<(Entity<Finder>, Subscription)>,
     focus: FocusHandle,
     /// The model new runs use.
@@ -252,6 +254,8 @@ pub struct App {
     _showed: Option<Subscription>,
     /// The folder for the next new run here, or none for one without.
     pub(crate) folder: Option<PathBuf>,
+    /// The project of the next new run if it has no folder or repository.
+    pub(crate) for_project: Option<(Place, String)>,
     pub(crate) folders: Folders,
     /// Whether that run works in a copy of the folder.
     pub(crate) copies: Copies,
@@ -480,6 +484,7 @@ impl App {
             light: Light::default(),
             folded: HashSet::new(),
             listed_more: HashMap::new(),
+            show_archived: false,
             finder: None,
             focus: cx.focus_handle(),
             model: SharedString::default(),
@@ -493,6 +498,7 @@ impl App {
             _open: None,
             _showed: None,
             folder: None,
+            for_project: None,
             folders: Folders::new(window, cx),
             copies: Copies::new(window, cx),
             repos,
@@ -627,13 +633,24 @@ impl App {
             }
             let names = run.map(|run| run.subagent_names.clone());
             let left = run.map(|run| run.commands.clone()).unwrap_or_default();
-            let place = run.map(|run| (SharedString::from(run.place()), run.plain));
+            let place = run.map(|run| {
+                // A folder or repository becomes one when something is kept.
+                let in_project = run.project.is_some() || !run.plain;
+                (SharedString::from(run.place()), run.plain, in_project)
+            });
+            // What a project's conversation asks about runs beside it.
+            let beside = run.filter(|run| run.coordinator).map(|run| run.id.place);
+            let others = self.list.iter().filter(|run| Some(run.id.place) == beside);
+            let titles = others.map(|run| (run.id.id.clone(), SharedString::from(&run.title)));
+            let titles = titles.collect();
             shown.update(cx, |shown, cx| {
                 shown.subagents.name(&names.unwrap_or_default());
-                let place = place.unwrap_or_else(|| (shown.place.clone(), shown.plain));
-                if (&shown.left, &shown.place, shown.plain) != (&left, &place.0, place.1) {
+                shown.titles = titles;
+                let was = (shown.place.clone(), shown.plain, shown.in_project);
+                let place = place.unwrap_or_else(|| was.clone());
+                if (&shown.left, &was) != (&left, &place) {
                     shown.left = left;
-                    (shown.place, shown.plain) = place;
+                    (shown.place, shown.plain, shown.in_project) = place;
                     cx.notify();
                 }
             });
@@ -694,6 +711,8 @@ impl App {
                 self.page = None;
             }
             self.new_in_cloud = None;
+            self.for_project
+                .take_if(|(place, _)| *place == Place::Cloud);
             if self.cloud.server.is_none() {
                 self.place = Place::Here;
             }
@@ -974,9 +993,10 @@ impl App {
                     ..message.clone()
                 };
                 let new = runs.new_in_cloud(&repo, &branch, new);
-                let Some(new) = self.done(new, cx) else {
+                let Some(mut new) = self.done(new, cx) else {
                     return;
                 };
+                new.project = self.next_project(cx).map(|project| project.id.clone());
                 let new = retry(self.new_in_cloud.take(), new);
                 if let Err(error) = new.clone().checked() {
                     self.error = Some(error.message.into());
@@ -996,14 +1016,19 @@ impl App {
                     return;
                 }
                 let message = message.clone();
+                let project = self.next_project(cx).map(|project| project.id.clone());
                 tokio::spawn(async move {
-                    let run = runs.create_here(folder.as_deref(), message).await?;
+                    let run = match project {
+                        Some(project) => runs.create_in_project(&project, message).await?,
+                        None => runs.create_here(folder.as_deref(), message).await?,
+                    };
                     Ok(Some(run))
                 })
             }
         };
         // Cleared now so typing can go on, and given back if sending fails.
         let written_to = self.unsent.here();
+        let project = self.for_project.take_if(|_| written_to.is_none());
         self.note = None;
         let attached = std::mem::take(&mut self.attached);
         let comments = review
@@ -1016,6 +1041,7 @@ impl App {
                 if sent.is_err() {
                     let comments = comments.unwrap_or_default();
                     this.give_back(written_to, typed, attached, comments, window, cx);
+                    this.for_project = this.for_project.take().or(project);
                 }
                 match (sent, lookout) {
                     (Err(error), Some(lookout)) if runs::lost(&error) => {
@@ -1205,7 +1231,9 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.folders.leave_clone();
         self.set_folder(folder, cx);
+        self.for_project = None;
         self.place = Place::Here;
         self.new_run(window, cx);
     }
@@ -1298,7 +1326,7 @@ impl App {
             let Ok(chosen) = chosen.await else { return };
             this.update(cx, |this, cx| {
                 if let Some(Some(folder)) = this.done(chosen, cx) {
-                    this.set_folder(folder.into_iter().next(), cx);
+                    this.use_folder(folder.into_iter().next(), cx);
                 }
             })
             .ok();
@@ -1906,6 +1934,7 @@ impl App {
             .child(div().flex_none().child(places))
             // A long name gives way.
             .children(here.into_iter().map(|one| div().min_w(px(40.)).child(one)))
+            .children(self.render_next_project(cx))
             .when(place == Place::Cloud, |this| {
                 this.child(div().flex_1().min_w_0().child(self.repository.clone()))
             })

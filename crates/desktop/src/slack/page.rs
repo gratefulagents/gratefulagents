@@ -9,7 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Integrations, OpenCloud, Reply, Snapshot, Target};
+use super::{Asking, Integrations, OpenCloud, Reply, Snapshot};
 use crate::cloud::Reach;
 use crate::runs::Place;
 use crate::{settings, theme};
@@ -21,6 +21,7 @@ impl Integrations {
         if !self.busy && self.selected != Some(place) {
             self.reset();
             self.selected = Some(place);
+            self.choose_set_up(place);
             self.load(window, cx);
             cx.notify();
         }
@@ -37,13 +38,22 @@ impl Integrations {
                 _ => {}
             }
         }
-        match &snapshot.status {
-            _ if snapshot.error.is_some() => (quiet, "Status unavailable"),
-            None => (quiet, "Checking…"),
-            Some(status) if status.config.is_none() => (quiet, "Not connected"),
-            Some(status) if status.needs_tokens => (theme.warning, "Needs tokens"),
-            Some(status) if status.connected => (theme.success, "Connected"),
-            Some(_) => (quiet, "Waiting for Slack…"),
+        if snapshot.error.is_some() {
+            return (quiet, "Status unavailable");
+        } else if snapshot.status.is_none() {
+            return (quiet, "Checking…");
+        }
+        let archived = self.archived(place, cx);
+        let mut all = snapshot.set_up();
+        if all.is_empty() {
+            return (quiet, "Not connected");
+        }
+        all.retain(|(project, _)| project.as_ref().is_none_or(|id| !archived.contains(id)));
+        match &all[..] {
+            [] => (quiet, "Paused"),
+            all if all.iter().any(|(_, s)| s.needs_tokens) => (theme.warning, "Needs tokens"),
+            all if all.iter().all(|(_, s)| s.connected) => (theme.success, "Connected"),
+            _ => (quiet, "Waiting for Slack…"),
         }
     }
 
@@ -150,21 +160,29 @@ impl Integrations {
             return form.render(status, self.place(), said, cx);
         }
         let theme = cx.theme();
-        let remark = |color: Hsla, text: &'static str| {
+        let remark = |color: Hsla, text: SharedString| {
             settings::row()
                 .child(settings::lane(theme::dot(color)))
                 .child(words(text).flex_1().min_w_0())
         };
-        let trouble = if status.needs_tokens {
+        let archived = self.project(cx).filter(|project| project.archived);
+        let trouble = if let Some(project) = archived {
+            let text = format!(
+                "“{}” is archived, so its Slack is paused. Restore the project to use it.",
+                project.title()
+            );
+            Some(remark(theme.muted_foreground, text.into()))
+        } else if status.needs_tokens {
             Some(remark(
                 theme.warning,
                 "This Mac can’t read the saved Slack tokens. Disconnect Slack, then connect it \
-                 again. Disconnecting drops waiting requests but keeps your runs.",
+                 again. Disconnecting drops waiting requests but keeps your runs."
+                    .into(),
             ))
         } else if !status.connected {
             Some(remark(
                 theme.muted_foreground,
-                "This takes a few seconds. If it goes on, check the connection to see why.",
+                "This takes a few seconds. If it goes on, check the connection to see why.".into(),
             ))
         } else {
             None
@@ -172,15 +190,15 @@ impl Integrations {
         let managed = status.managed.then(|| {
             remark(
                 theme.muted_foreground,
-                "Your server’s deployment manages this connection. Change it there.",
+                "Your server’s deployment manages this connection. Change it there.".into(),
             )
         });
         let facts = self.facts(status, config, cx);
         let rows = trouble.into_iter().chain(managed).chain(facts);
-        let actions = if self.confirming && !status.managed {
-            self.disconnecting(status.version, cx)
-        } else {
-            self.actions(status, config, cx)
+        let actions = match self.confirming.as_ref().filter(|_| !status.managed) {
+            Some(Asking::Disconnect) => self.disconnecting(status.version, cx),
+            Some(Asking::Move(to)) => self.moving(to, status.version, cx),
+            None => self.actions(status, config, cx),
         };
         let personal = !status.managed && !status.needs_tokens;
         v_flex()
@@ -235,17 +253,19 @@ impl Integrations {
                 .label("Disconnect…")
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.confirming = true;
+                    this.confirming = Some(Asking::Disconnect);
                     this.note = None;
                     cx.notify();
                 }))
         });
+        let elsewhere = (!status.managed).then(|| self.use_for(cx)).flatten();
         h_flex()
             .flex_wrap()
             .gap(px(8.))
             .children(slack)
             .children(edit)
             .child(test)
+            .children(elsewhere)
             .child(div().flex_1())
             .children(disconnect)
     }
@@ -258,11 +278,7 @@ impl Integrations {
             .disabled(self.busy)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.work(window, cx, move |target| async move {
-                    match target {
-                        Target::Mac(service) => service.delete_slack(version).await,
-                        Target::Cloud(client) => client.delete_slack(version).await,
-                    }
-                    .map(Reply::Changed)
+                    target.disconnect(version).await.map(Reply::Changed)
                 });
             }));
         let no = Button::new("keep-slack")
@@ -271,7 +287,7 @@ impl Integrations {
             .label("Cancel")
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.confirming = false;
+                this.confirming = None;
                 cx.notify();
             }));
         v_flex()
@@ -305,6 +321,8 @@ impl Integrations {
         let repos: Vec<_> = repos.collect();
         let start = match config.branch.as_str() {
             _ if repos.is_empty() => "Start in an empty folder".into(),
+            // Each of a project's repositories has its own.
+            "" => "Start from the branches chosen in the project".into(),
             "HEAD" if place == Place::Here => "Start from your current commit".into(),
             branch => format!("Start from {branch}"),
         };
@@ -330,11 +348,13 @@ impl Integrations {
         let owner = plain(or(&status.owner_name, &config.owner));
         let answers = vec![(answers.join(", "), posted.to_owned())];
         let drafts = plain("It asks you privately about DMs and @mentions".into());
+        let room = plain("Go to the project conversation".into());
         [
             Some(("Workspace", workspace)),
             Some(("Owner", owner)),
             (!repos.is_empty()).then_some((repositories, repos)),
             Some(("Answers in", answers)),
+            config.conversation.then_some(("Your DMs", room)),
             teammates.map(|who| ("Teammates", plain(who))),
             config.draft_runs.then_some(("Draft runs", drafts)),
             Some(("New runs", plain(format!("{start} with {model}")))),
@@ -357,7 +377,7 @@ impl Integrations {
             .small()
             .outline()
             .label("Refresh")
-            .disabled(self.busy || current.reading.is_some() || self.confirming)
+            .disabled(self.busy || current.reading.is_some() || self.confirming.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)));
         Some(
             h_flex()
@@ -474,6 +494,7 @@ impl Render for Integrations {
             cx,
         )
         .child(self.places(cx))
+        .children(self.scope(cx))
         .children(said)
         .children(details);
         settings::scroll("integrations-scroll", &self.scroll, parts)

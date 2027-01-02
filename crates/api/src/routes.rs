@@ -23,6 +23,12 @@ pub const GITHUB: &str = "/v1/github";
 pub const SLACK: &str = "/v1/slack";
 /// POST [`crate::slack::Probe`]: [`crate::slack::Check`], without saving.
 pub const SLACK_CHECK: &str = "/v1/slack/check";
+/// GET: every [`crate::slack::Connection`] there is, that of [`SLACK`] first.
+/// POST [`crate::slack::Move`]: the status of what it is for then.
+pub const SLACK_CONNECTIONS: &str = "/v1/slack/connections";
+/// As [`SLACK`] and [`SLACK_CHECK`], for a Slack of the project's own.
+pub const PROJECT_SLACK: &str = "/v1/projects/{project}/slack";
+pub const PROJECT_SLACK_CHECK: &str = "/v1/projects/{project}/slack/check";
 /// GET: the user's [`crate::automation::Automation`]s. POST a versioned
 /// [`crate::automation::Change`] to save, pause, resume, delete or run one.
 pub const AUTOMATIONS: &str = "/v1/automations";
@@ -48,6 +54,9 @@ pub const PROJECT_BY_ID: &str = "/v1/projects/{project}";
 /// POST [`crate::NewRun`]: like [`COORDINATORS`], if its repository is still
 /// in this project.
 pub const PROJECT_COORDINATORS: &str = "/v1/projects/{project}/coordinators";
+/// POST [`crate::NewRun`]: as for [`RUNS`], in this project and without a
+/// repository. An older server must not start one outside of it.
+pub const PROJECT_RUNS: &str = "/v1/projects/{project}/runs";
 /// GET: the runs now, and again whenever one changes.
 pub const WATCH_RUNS: &str = "/v1/runs/watch";
 /// GET: the [`crate::Run`]. PATCH [`crate::ChangeRun`]: the same, changed.

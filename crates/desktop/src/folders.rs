@@ -44,6 +44,8 @@ struct Cloning {
     name: SharedString,
     /// How many hundredths have arrived.
     arrived: u8,
+    /// Whether the next run here is still for it.
+    wanted: bool,
     _work: Task<()>,
 }
 
@@ -69,6 +71,13 @@ impl Folders {
 
     pub fn is_cloning(&self) -> bool {
         self.cloning.is_some()
+    }
+
+    /// The next run is for something else than the clone being made.
+    pub fn leave_clone(&mut self) {
+        if let Some(cloning) = &mut self.cloning {
+            cloning.wanted = false;
+        }
     }
 }
 
@@ -316,15 +325,24 @@ impl App {
         self.folders.open = false;
         self.focus_again(window, cx);
         match goal {
-            Goal::Folder(folder) => self.set_folder(folder, cx),
+            Goal::Folder(folder) => self.use_folder(folder, cx),
             Goal::Other => self.choose_folder(window, cx),
             Goal::Token => self.ask_for_token(window, cx),
             Goal::Repo(repo) => match self.folders.clones.get(&git::key(&repo)) {
-                Some(folder) => self.set_folder(Some(folder.clone()), cx),
+                Some(folder) => self.use_folder(Some(folder.clone()), cx),
                 None => self.ask_where(repo, window, cx),
             },
         }
         cx.notify();
+    }
+
+    /// Have the next run here work in `folder`, as the user chose. That is in
+    /// whatever project the folder belongs to.
+    pub(crate) fn use_folder(&mut self, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        if folder.is_some() {
+            self.for_project = None;
+        }
+        self.set_folder(folder, cx);
     }
 
     /// Ask which folder to clone `repo` into.
@@ -377,8 +395,8 @@ impl App {
             }
             let made = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
-                this.folders.cloning = None;
-                if let Some(folder) = this.done(made, cx) {
+                let wanted = this.folders.cloning.take().is_some_and(|it| it.wanted);
+                if let Some(folder) = this.done(made, cx).filter(|_| wanted) {
                     this.set_folder(Some(folder), cx);
                 }
                 cx.notify();
@@ -386,9 +404,11 @@ impl App {
             .ok();
         });
         self.error = None;
+        self.for_project = None;
         self.folders.cloning = Some(Cloning {
             name,
             arrived: 0,
+            wanted: true,
             _work: work,
         });
         cx.notify();

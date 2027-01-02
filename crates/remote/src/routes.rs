@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::automation::{self, Action};
-use api::{Code, Error, Json, News, Result, Update, lines};
+use api::{Code, Error, Json, Result, Update, lines};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State};
@@ -327,8 +327,7 @@ impl ListedRun {
 
     /// What there is to hear of it, which was as `before`.
     fn news(&self, before: &Self) -> Option<Told> {
-        let how = |run: &Self| (run.run.status, run.run.asks);
-        let news = News::of(how(before), how(self))?;
+        let news = self.run.news((before.run.status, before.run.asks))?;
         Some(Told {
             run: self.run.id.clone(),
             text: news.told(self.run.says.as_deref()),
@@ -421,8 +420,10 @@ async fn converse<P: Place>(
                     // How the run is comes first: its calls are told by that.
                     biased;
                     listed = runs.recv() => {
+                        let listed = listed.unwrap_or_default();
+                        shown.named(&listed);
                         // It is gone with the rest, or was deleted.
-                        let now = listed.into_iter().flatten().find(|listed| listed.id == run);
+                        let now = listed.into_iter().find(|listed| listed.id == run);
                         let Some(mut now) = now.map(ListedRun::new) else {
                             return;
                         };
@@ -838,6 +839,8 @@ impl Written {
 struct Wish {
     id: String,
     folder: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
     copy: bool,
     model: String,
     effort: Option<String>,
@@ -855,6 +858,7 @@ async fn start<P: Place>(
         let new = NewRun {
             id: wish.id,
             folder: wish.folder,
+            project: wish.project,
             copy: wish.copy,
             model: wish.model,
             effort: wish.effort,

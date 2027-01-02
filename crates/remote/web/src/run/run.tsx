@@ -7,7 +7,7 @@ import type { Changes } from "../changes.ts";
 import { checks } from "../connection.ts";
 import { at } from "../converse.ts";
 import { Face, moodOf } from "../crew.tsx";
-import type { Chosen } from "../known.ts";
+import { type Chosen, projects } from "../known.ts";
 import { atWork } from "../list.ts";
 import { tell, told } from "../net.ts";
 import { place } from "../route.ts";
@@ -37,6 +37,7 @@ export function RunScreen({ changes }: { changes: Changes }) {
   const rows = useTalk((talk) => talk.rows);
   const show = useShow();
   const works = run?.status === "running" && !run.asks;
+  const steers = useStore(projects).now?.projects.some(({ coordinator }) => coordinator === id);
 
   // What the user sent is told of by now.
   const saids = useTalk(({ rows, waiting }) => rows.filter(({ row }) => row.is === "said").length + waiting.length);
@@ -92,7 +93,7 @@ export function RunScreen({ changes }: { changes: Changes }) {
         face={run && <Face mood={moodOf({ ...run, unread: false })} name={id} className="size-7" />}
         id="run-title"
         title={run?.title}
-        about={run && (run.project || "No folder")}
+        about={run && (steers ? "Project conversation" : run.project || "No folder")}
         act={run ? more : undefined}
       >
         {run && (

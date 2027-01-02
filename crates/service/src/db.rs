@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use runner_core::event::{self, Answer, Answerer, Event, Outcome};
+use runner_core::event::{self, Answer, Answerer, Event, Image, Outcome, is_report};
 use runner_core::picture::{Message, Picture};
 use runner_core::subagents;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,14 @@ pub struct Run {
     pub plain: bool,
     #[serde(default)]
     pub coordinator: bool,
+    /// The project it was started for, where its folder doesn't say: one
+    /// without a folder, or a project's conversation.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Whether its last task came from the project's conversation, which hears
+    /// how it ends.
+    #[serde(default)]
+    pub delegated: bool,
     pub model: String,
     /// How hard its model thinks, or None for as it does by default.
     pub effort: Option<String>,
@@ -145,6 +153,8 @@ pub(crate) struct NewRun<'a> {
     pub effort: Option<&'a str>,
     pub prompt: &'a Message,
     pub background: String,
+    /// As in [`Run::project`].
+    pub project: Option<&'a str>,
 }
 
 impl Db {
@@ -168,11 +178,31 @@ impl Db {
 
     pub async fn interrupt_running(&self) -> Result<()> {
         sqlx::query(
-            "UPDATE runs SET status = 'interrupted', unread = TRUE WHERE status = 'running'",
+            "UPDATE runs SET status = 'interrupted', unread = TRUE, report_due = delegated
+             WHERE status = 'running'",
         )
         .execute(&self.0)
         .await?;
         Ok(())
+    }
+
+    /// The runs that ended without their project's conversation being told.
+    pub(crate) async fn reports_due(&self) -> Result<Vec<String>> {
+        let due = sqlx::query_scalar("SELECT id FROM runs WHERE report_due ORDER BY updated_at");
+        Ok(due.fetch_all(&self.0).await?)
+    }
+
+    /// Whether `run` ended and its project's conversation is still to be told,
+    /// which from now on it is not.
+    pub(crate) async fn owed_report(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<bool> {
+        let owed = sqlx::query(
+            "UPDATE runs SET report_due = FALSE
+             WHERE id = $1 AND report_due AND status NOT IN ('running', 'asking')",
+        )
+        .bind(run)
+        .execute(&mut **tx)
+        .await?;
+        Ok(owed.rows_affected() == 1)
     }
 
     /// Note that the user looked at `run`. Whether that is new.
@@ -234,6 +264,7 @@ impl Db {
             effort,
             prompt,
             background: String::new(),
+            project: None,
         };
         self.create(new).await
     }
@@ -267,6 +298,8 @@ impl Db {
             worktree: new.worktree.cloned(),
             plain: new.plain,
             coordinator: false,
+            project: new.project.map(Into::into),
+            delegated: is_delegated(&input),
             model: new.model.to_owned(),
             effort: new.effort.map(Into::into),
             status: Status::Running,
@@ -279,8 +312,8 @@ impl Db {
         sqlx::query(
             "INSERT INTO runs
                 (id, title, workspace, model, status, created_at, updated_at, worktree, effort,
-                 plain)
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9)",
+                 plain, project)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10)",
         )
         .bind(&run.id)
         .bind(&run.title)
@@ -291,6 +324,7 @@ impl Db {
         .bind(new.worktree.map(serde_json::to_string).transpose()?)
         .bind(&run.effort)
         .bind(run.plain)
+        .bind(&run.project)
         .execute(&mut **tx)
         .await?;
         insert_images(tx, &run.id, &new.prompt.images).await?;
@@ -321,7 +355,7 @@ impl Db {
         } else {
             Self::create_in(&mut tx, new).await?
         };
-        move_inputs(&mut tx, &run.id, false).await?;
+        move_inputs(&mut tx, &run.id, |_| true).await?;
         tx.commit().await?;
         Ok(run)
     }
@@ -340,6 +374,8 @@ impl Db {
             worktree: worktree.cloned(),
             plain: false,
             coordinator: false,
+            project: None,
+            delegated: false,
             model: arriving.model.clone(),
             effort: arriving.effort.clone(),
             status: Status::Done,
@@ -514,6 +550,42 @@ impl Db {
         Self::runs_in(&mut connection).await
     }
 
+    /// Leave `report`, how a run it gave work ended, for a project's
+    /// conversation, in place of one on that run it has not read yet. If it is
+    /// to `wake` and rests, marks it running and returns it: the caller must
+    /// start an agent.
+    pub(crate) async fn report_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        conversation: &str,
+        report: &Event,
+        wake: bool,
+    ) -> Result<Option<Run>> {
+        if let Event::Reported { run: Some(of), .. } = report {
+            sqlx::query(
+                "DELETE FROM inputs WHERE run_id = $1 AND json_extract(body, '$.run.run') = $2",
+            )
+            .bind(conversation)
+            .bind(&of.run)
+            .execute(&mut **tx)
+            .await?;
+        }
+        insert_input(tx, conversation, report).await?;
+        if !wake {
+            return Ok(None);
+        }
+        sqlx::query(
+            "UPDATE runs SET status = 'running', updated_at = $2
+             WHERE id = $1 AND status = 'done' RETURNING *",
+        )
+        .bind(conversation)
+        .bind(now())
+        .fetch_optional(&mut **tx)
+        .await?
+        .as_ref()
+        .map(read_run)
+        .transpose()
+    }
+
     pub(crate) async fn runs_in(connection: &mut SqliteConnection) -> Result<Vec<Run>> {
         sqlx::query("SELECT * FROM runs ORDER BY updated_at DESC, id DESC")
             .fetch_all(connection)
@@ -523,16 +595,19 @@ impl Db {
             .collect()
     }
 
+    /// All runs but those that came in through a Slack other than that of
+    /// `project`: people outside it may read what they say.
     pub(crate) async fn for_look_back_in(
         connection: &mut SqliteConnection,
-        run: &str,
+        project: Option<&str>,
     ) -> Result<Vec<Run>> {
         sqlx::query(
-            "SELECT * FROM runs WHERE NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = ?)
-             AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = runs.id)
-             ORDER BY updated_at DESC, id DESC",
+            "SELECT r.* FROM runs r LEFT JOIN slack_runs s ON s.run_id = r.id
+             LEFT JOIN slack_connections c ON c.installation = s.installation
+             WHERE s.run_id IS NULL OR c.project = ?
+             ORDER BY r.updated_at DESC, r.id DESC",
         )
-        .bind(run)
+        .bind(project)
         .fetch_all(connection)
         .await?
         .iter()
@@ -615,7 +690,14 @@ impl Db {
 
     pub async fn inputs(&self, run: &str) -> Result<Vec<Event>> {
         let mut connection = self.0.acquire().await?;
-        let inputs = read_inputs(&mut connection, run).await?;
+        Self::inputs_in(&mut connection, run).await
+    }
+
+    pub(crate) async fn inputs_in(
+        connection: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<Vec<Event>> {
+        let inputs = read_inputs(connection, run).await?;
         Ok(inputs.into_iter().map(|(_, event)| event).collect())
     }
 
@@ -623,6 +705,20 @@ impl Db {
     pub async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
         let mut connection = self.0.acquire().await?;
         read_image(&mut connection, run, id).await
+    }
+
+    /// The `images` of `run`, to go with a message to another one.
+    pub(crate) async fn pictures_in(
+        connection: &mut SqliteConnection,
+        run: &str,
+        images: &[Image],
+    ) -> Result<Vec<Picture>> {
+        let mut pictures = Vec::new();
+        for image in images {
+            let picture = read_image(connection, run, &image.id).await?;
+            pictures.push(picture.context("An image can’t be read any more. Leave out images.")?);
+        }
+        Ok(pictures)
     }
 
     /// Give the user back their message to the agent that reads `text`, the
@@ -643,7 +739,7 @@ impl Db {
         if running && inputs.len() == 1 && !goes_on(&mut tx, run).await? {
             return Ok(None);
         }
-        let (id, input) = inputs.swap_remove(found);
+        let (id, input) = inputs.remove(found);
         let Event::User { text, images, .. } = input else {
             return Ok(None);
         };
@@ -651,6 +747,23 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // Who wrote last now is whom it works for.
+        let mut waiting = inputs.iter().rev().map(|(_, input)| input);
+        let last = match waiting.find(|input| is_message(input)) {
+            Some(message) => is_delegated(message),
+            None => {
+                let body: Option<String> = sqlx::query_scalar(
+                    "SELECT body FROM events WHERE run_id = $1
+                     AND json_extract(body, '$.type') = 'user' ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(run)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let read = body.map(|body| serde_json::from_str(&body)).transpose()?;
+                read.is_some_and(|message| is_delegated(&message))
+            }
+        };
+        set_delegated(&mut tx, run, last).await?;
         let mut pictures = Vec::new();
         for image in &images {
             pictures.extend(read_image(&mut tx, run, &image.id).await?);
@@ -781,7 +894,9 @@ impl Db {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
         insert_events(&mut tx, run, question.as_slice(), Some(now())).await?;
-        let (last, more) = move_inputs(&mut tx, run, false).await?;
+        // How another run ended is no answer, and has to wait for that: the
+        // question stays the last of its events until then.
+        let (last, more) = move_inputs(&mut tx, run, |event| !is_report(event)).await?;
         if more.is_empty() {
             set_status(&mut tx, run, Status::Asking).await?;
         }
@@ -798,7 +913,10 @@ impl Db {
     ) -> Result<(i64, Vec<Event>)> {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
-        let (last, events) = move_inputs(&mut tx, run, only_for_subagents).await?;
+        let (last, events) = move_inputs(&mut tx, run, |event| {
+            !only_for_subagents || event::to_subagent(event).is_some()
+        })
+        .await?;
         // Nothing to save is the usual case, and should not count as activity.
         if !events.is_empty() {
             tx.commit().await?;
@@ -829,14 +947,14 @@ impl Db {
     pub async fn finish(&self, run: &str, outcome: Outcome) -> Result<(i64, Vec<Event>)> {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
-        let (last, more) = move_inputs(&mut tx, run, false).await?;
+        let (last, more) = move_inputs(&mut tx, run, |_| true).await?;
         if outcome == Outcome::Done && !more.is_empty() {
             tx.commit().await?;
             return Ok((last, more));
         }
         set_status(&mut tx, run, Status::from(&outcome)).await?;
         // Who stopped it was there.
-        sqlx::query("UPDATE runs SET unread = $2 WHERE id = $1")
+        sqlx::query("UPDATE runs SET unread = $2, report_due = delegated WHERE id = $1")
             .bind(run)
             .bind(outcome != Outcome::Stopped)
             .execute(&mut *tx)
@@ -929,10 +1047,37 @@ async fn set_asks(
     Ok(())
 }
 
+fn is_delegated(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::User {
+            delegated: true,
+            ..
+        }
+    )
+}
+
+fn is_message(event: &Event) -> bool {
+    matches!(event, Event::User { .. })
+}
+
+/// Whether the last task of `run` came from its project's conversation.
+async fn set_delegated(tx: &mut Transaction<'_, Sqlite>, run: &str, delegated: bool) -> Result<()> {
+    sqlx::query("UPDATE runs SET delegated = $2 WHERE id = $1 AND delegated IS NOT $2")
+        .bind(run)
+        .bind(delegated)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn insert_input(tx: &mut Transaction<'_, Sqlite>, run: &str, input: &Event) -> Result<()> {
     // An answer, or a message in place of one.
-    if event::to_subagent(input).is_none() {
+    if event::to_subagent(input).is_none() && !is_report(input) {
         set_asks(tx, run, None).await?;
+    }
+    if is_message(input) {
+        set_delegated(tx, run, is_delegated(input)).await?;
     }
     sqlx::query("INSERT INTO inputs (id, run_id, body) VALUES ($1, $2, $3)")
         .bind(Uuid::now_v7().to_string())
@@ -983,16 +1128,16 @@ async fn goes_on(connection: &mut SqliteConnection, run: &str) -> Result<bool> {
     }
 }
 
-/// Save what waits for the agent, or only what its subagents are to read.
-/// Returns that, and the number of the last event.
+/// Save those that are `wanted` of what waits for the agent. Returns them, and
+/// the number of the last event.
 async fn move_inputs(
     tx: &mut Transaction<'_, Sqlite>,
     run: &str,
-    only_for_subagents: bool,
+    wanted: impl Fn(&Event) -> bool,
 ) -> Result<(i64, Vec<Event>)> {
     let mut events = Vec::new();
     for (id, event) in read_inputs(tx, run).await? {
-        if only_for_subagents && event::to_subagent(&event).is_none() {
+        if !wanted(&event) {
             continue;
         }
         sqlx::query("DELETE FROM inputs WHERE id = $1")
@@ -1047,6 +1192,7 @@ async fn insert_event(
 fn read_run(row: &SqliteRow) -> Result<Run> {
     let status: &str = row.try_get("status")?;
     let worktree: Option<&str> = row.try_get("worktree")?;
+    let coordinates: Option<String> = row.try_get("coordinates")?;
     Ok(Run {
         id: row.try_get("id")?,
         title: row.try_get("title")?,
@@ -1056,7 +1202,9 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .transpose()
             .context("could not read where a run works")?,
         plain: row.try_get("plain")?,
-        coordinator: row.try_get::<Option<&str>, _>("coordinates")?.is_some(),
+        coordinator: coordinates.is_some(),
+        project: coordinates.or(row.try_get("project")?),
+        delegated: row.try_get("delegated")?,
         model: row.try_get("model")?,
         effort: row.try_get("effort")?,
         status: Status::ALL
@@ -1266,5 +1414,44 @@ mod tests {
         assert_eq!(unsend(0, "and this").await, Some("and this".into()));
         assert!(db.inputs(&run).await.unwrap().is_empty());
         assert!(db.unsend("none", 0, "go").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_run_works_for_who_wrote_last_of_what_was_not_taken_back() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Db::open(&home.path().join("data.db")).await.unwrap();
+        let prompt = "go".into();
+        let run = db.create_run("/", "gpt-test", None, &prompt, None).await;
+        let run = run.unwrap().id;
+        db.take_inputs(&run, false).await.unwrap();
+        let delegated = async || db.run(&run).await.unwrap().unwrap().delegated;
+        let task = Message::from("fix it").delegated();
+        for (message, conversation) in [
+            (&task, true),
+            (&Event::user("wait"), false),
+            (&Event::user("stop there"), false),
+        ] {
+            db.add_input(&run, message, &[]).await.unwrap();
+            assert_eq!(delegated().await, conversation);
+        }
+        for (at, text, conversation) in [
+            (2, "stop there", false),
+            (1, "wait", true),
+            (0, "fix it", false),
+        ] {
+            db.unsend(&run, at, text).await.unwrap().unwrap();
+            assert_eq!(delegated().await, conversation, "without {text}");
+        }
+        // Also once the agent has read it.
+        db.add_input(&run, &task, &[]).await.unwrap();
+        db.take_inputs(&run, false).await.unwrap();
+        db.add_input(&run, &Event::user("wait"), &[]).await.unwrap();
+        db.add_input(&run, &Event::user("go on"), &[])
+            .await
+            .unwrap();
+        db.unsend(&run, 1, "go on").await.unwrap().unwrap();
+        assert!(!delegated().await);
+        db.unsend(&run, 0, "wait").await.unwrap().unwrap();
+        assert!(delegated().await);
     }
 }

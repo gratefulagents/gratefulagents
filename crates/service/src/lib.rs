@@ -44,7 +44,7 @@ use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
 };
 use runner_core::login::Login;
-use runner_core::mcp::Servers;
+use runner_core::mcp::{Allowed, Servers};
 use runner_core::model::{self, Allowance, ModelChoice, RunModel};
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
@@ -144,7 +144,7 @@ struct Inner {
     tokens: ByProvider<Mutex<Option<Arc<dyn TokenSource>>>>,
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// The MCP servers of each run that is working or asking.
-    servers: Mutex<HashMap<String, Arc<Servers>>>,
+    servers: Mutex<HashMap<String, (Arc<Servers>, Allowed)>>,
     /// Desktops offering the picker, and the window shared for each turn.
     pickers: AtomicUsize,
     windows: Mutex<HashMap<String, Arc<Window>>>,
@@ -152,8 +152,9 @@ struct Inner {
     commands: Mutex<HashMap<String, Arc<Commands>>>,
     /// Those started to see how they are.
     checks: Mutex<Vec<Weak<Servers>>>,
-    /// Runs borrow the owner's Slack sign-in, never the bot credentials.
-    slack: Mutex<Option<Arc<slack::Personal>>>,
+    /// Runs borrow the owner's Slack sign-in, never the bot credentials. By
+    /// project, with the one for all other runs as none.
+    slack: Mutex<HashMap<String, Arc<slack::Personal>>>,
     /// Model lists are private to the account that requested them.
     models: model::Catalog,
     signals: broadcast::Sender<Signal>,
@@ -227,8 +228,12 @@ impl Service {
         }
         let db = Db::open(&home.join("grateful.db")).await?;
         db.interrupt_running().await?;
+        let due = db.reports_due().await?;
         let service = Self::with(home, http, db, Some(lock), None);
         service.clear_up().await?;
+        for run in due {
+            service.report(&run).await;
+        }
         Ok(service)
     }
 
@@ -826,6 +831,7 @@ impl Service {
         let servers = std::mem::take(&mut *lock(&self.0.servers));
         let all = servers
             .into_values()
+            .map(|(servers, _)| servers)
             .chain(checks.iter().filter_map(Weak::upgrade));
         all.for_each(|servers| servers.stop());
         for stopped in commands {
@@ -941,22 +947,17 @@ impl Service {
             async move {
                 // Resolve project context afresh at the start of each turn.
                 let context = service.run_project(&run).await?;
-                let past = run.folder().filter(|_| context.is_some()).map(|folder| {
+                let allowed = service.allowed_servers(&run).await?;
+                let past = context.is_some().then(|| {
                     let others = past::Others {
                         service: service.clone(),
-                        run: run.id.clone(),
-                        folder: folder.to_owned(),
-                        coordinator: run.coordinator,
+                        run: run.clone(),
                     };
                     Arc::new(others) as runner_core::past::Shared
                 });
                 let subagent_names = run.subagent_names.clone();
-                let setup = Arc::new(setup::RunSetup {
-                    service: service.clone(),
-                    run,
-                    context,
-                    running: store.running.clone(),
-                });
+                let running = store.running.clone();
+                let setup = Arc::new(setup::RunSetup::new(service.clone(), run, context, running));
                 let coordinator = setup.coordinator();
                 if !coordinator && store.inner.pickers.load(Ordering::Acquire) > 0 {
                     store.picker = store.inner.can_pick(&store.run).await;
@@ -965,7 +966,7 @@ impl Service {
                 let mcp = if coordinator || cancel.is_cancelled() {
                     Arc::default()
                 } else {
-                    let mcp = service.run_servers(&setup.run);
+                    let mcp = service.run_servers(&setup.run, &allowed);
                     slack::add_to_run(&store.inner, &store.run, &mcp).await;
                     mcp
                 };
@@ -1040,6 +1041,7 @@ impl Service {
             running.over.cancel();
             // One may have ended just as the turn did.
             service.wake(&store.run).await;
+            service.report(&store.run).await;
         });
     }
 }

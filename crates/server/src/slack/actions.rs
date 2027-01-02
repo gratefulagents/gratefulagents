@@ -15,7 +15,7 @@ use super::input::{Link, Start};
 use super::{Slack, code, context, field, pulls, valid_branch, views};
 use crate::runs;
 
-pub(super) use slack_kit::{button, escaped, literal};
+pub(super) use slack_kit::{button, escaped, literal, on_repository};
 
 impl Slack<'_> {
     // Put a button or form in the same FIFO as text sent to its thread.
@@ -36,6 +36,9 @@ impl Slack<'_> {
             .fetch_optional(&self.server.0.pool)
             .await?
         } else if let Ok(id) = value.split(':').next().unwrap_or_default().parse() {
+            if self.lead().await? == Some(id) {
+                return Ok(self.lead_lane());
+            }
             self.link(id).await?.map(|l| (l.channel, l.thread))
         } else {
             None
@@ -131,7 +134,7 @@ impl Slack<'_> {
 
     pub(super) async fn changes(&self, run: &Run) -> Result<Changes> {
         ensure!(
-            !run.repo.is_empty() && self.permitted(run) && run.status != Status::Moved,
+            on_repository(run) && self.permitted(run) && run.status != Status::Moved,
             "Run unavailable"
         );
         let Worked::Changes { changes } = self.server.ask_work(&run.id, Work::Changes).await?
@@ -180,11 +183,14 @@ impl Slack<'_> {
             }
             "new" => {
                 let repo = field(job, "repo");
-                let branch = field(job, "branch");
+                let mut branch = field(job, "branch").to_owned();
+                if branch.is_empty() && !self.repos.is_empty() {
+                    branch = self.branch_of(repo);
+                }
                 let available = if self.repos.is_empty() {
                     repo.is_empty() && branch.is_empty()
                 } else {
-                    self.repos.iter().any(|r| r == repo) && valid_branch(branch)
+                    self.repos.iter().any(|r| r == repo) && valid_branch(&branch)
                 };
                 ensure!(available, "Checkout unavailable");
                 let mut message = context::Task::from(task);
@@ -213,7 +219,7 @@ impl Slack<'_> {
                         requester: &self.owner,
                         ts: None,
                         repo,
-                        branch,
+                        branch: &branch,
                         choice: None,
                         message,
                     },
@@ -328,7 +334,14 @@ impl Slack<'_> {
         .bind(&self.owner)
         .fetch_one(&self.server.0.pool)
         .await?;
-        let view = views::home(&self.repos, &self.branch, &runs, drafts);
+        let branch = self.repos.first().map(|repo| self.branch_of(repo));
+        let view = views::home(
+            &self.repos,
+            &branch.unwrap_or_default(),
+            self.kit_project(),
+            &runs,
+            drafts,
+        );
         self.web
             .call("views.publish", json!({"user_id":self.owner,"view":view}))
             .await?;
@@ -383,7 +396,7 @@ impl Slack<'_> {
                     .await
             }
             "!archive" => self.dm("This only works in an idle Slack Code channel.").await,
-            "!changes" if owner && run.repo.is_empty() => {
+            "!changes" if owner && !on_repository(&run) => {
                 self.dm("This run started without a repository. Ask me to show the changes in the folder you cloned.").await
             }
             "!changes" if owner => {
@@ -413,7 +426,9 @@ impl Slack<'_> {
                     return say(&status).await;
                 }
                 let prs = pulls::summary(self, link.run_id).await?;
-                let target = if run.repo.is_empty() {
+                let target = if run.coordinator {
+                    "Project conversation".to_owned()
+                } else if run.repo.is_empty() {
                     "No repository attached".to_owned()
                 } else {
                     let repo = run.repo.trim_start_matches("https://github.com/");
@@ -448,7 +463,7 @@ impl Slack<'_> {
         // No checkout means there is no repository allowlist to match against.
         let linked: HashSet<String> = sqlx::query_scalar(
             "SELECT s.run_id::text FROM slack_runs s JOIN runs r ON r.id=s.run_id
-             WHERE s.team=$1 AND s.bot=$2 AND s.owner=$3 AND r.repo=''",
+             WHERE s.team=$1 AND s.bot=$2 AND s.owner=$3 AND (r.repo='' OR r.coordinates IS NOT NULL)",
         )
         .bind(&self.team)
         .bind(&self.bot_id)
@@ -462,7 +477,7 @@ impl Slack<'_> {
             .runs()
             .await?
             .iter()
-            .filter(|r| !r.repo.is_empty() || linked.contains(&r.id))
+            .filter(|r| on_repository(r) || linked.contains(&r.id))
             .filter(|r| self.permitted(r) && r.status != Status::Moved)
             .take(10)
         {
@@ -479,7 +494,10 @@ impl Slack<'_> {
     pub(super) async fn attach(&self, id: i64, thread: &str, target: &str) -> Result<()> {
         if self.repos.is_empty() {
             return self
-                .dm("To link a cloud run, first choose its repository in Slack settings.")
+                .dm(match self.project {
+                    Some(_) => "To link a cloud run, first add its repository to the project.",
+                    None => "To link a cloud run, first choose its repository in Slack settings.",
+                })
                 .await;
         }
         let Ok(run) = Uuid::parse_str(target.trim_matches('`')) else {
@@ -488,7 +506,7 @@ impl Slack<'_> {
         let mut tx = self.claim(id).await?;
         let state = runs::lock(&mut tx, run).await?;
         ensure!(
-            !state.run.repo.is_empty()
+            on_repository(&state.run)
                 && self.permitted(&state.run)
                 && state.run.status != Status::Moved,
             "Checkout unavailable"
@@ -501,8 +519,8 @@ impl Slack<'_> {
                 .await;
         }
         let seq = runs::last_seq(&mut tx, run).await?;
-        let added=sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread,seen) VALUES($1,$2,$3,$4,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
-            .bind(run).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(&self.im).bind(thread).bind(seq).execute(&mut *tx).await?;
+        let added=sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread,seen,project) VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
+            .bind(run).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(&self.im).bind(thread).bind(seq).bind(self.project_id()).execute(&mut *tx).await?;
         runs::commit(tx).await?;
         if added.rows_affected() == 0 {
             return self

@@ -6,6 +6,8 @@ use runner_core::changes::{Changed, Changes};
 use runner_core::tools::visible;
 use serde_json::{Value, json};
 
+use crate::{Project, on_repository};
+
 fn plain(text: &str) -> Value {
     json!({"type": "plain_text", "text": text, "emoji": false})
 }
@@ -59,6 +61,13 @@ fn target(repo: &str, branch: &str) -> String {
     }
 }
 
+fn place(run: &Run) -> String {
+    match run.coordinator {
+        true => "Project conversation".into(),
+        false => target(&run.repo, &run.branch),
+    }
+}
+
 fn title(run: &Run) -> String {
     let title = api::title(&run.title);
     if title.is_empty() {
@@ -95,7 +104,7 @@ fn summary(run: &Run) -> [Value; 2] {
     }
     [
         json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": heading}]}),
-        context(&format!("{status}  ·  {}", target(&run.repo, &run.branch))),
+        context(&format!("{status}  ·  {}", place(run))),
     ]
 }
 
@@ -115,7 +124,7 @@ fn controls(run: &Run) -> Value {
     if run.status != Status::Moved {
         let label = if active(run) { "Steer" } else { "Resume" };
         buttons.push(control("resume", label));
-        if !run.repo.is_empty() {
+        if on_repository(run) {
             buttons.push(control("changes", "Review changes"));
         }
     }
@@ -128,7 +137,7 @@ fn controls(run: &Run) -> Value {
             "confirm": plain("Stop run"), "deny": plain("Cancel"), "style": "danger"
         });
         buttons.push(stop);
-    } else if run.status != Status::Moved && !run.repo.is_empty() {
+    } else if run.status != Status::Moved && on_repository(run) {
         buttons.push(control("test", "Run tests"));
         buttons.push(control("pr", "Draft PR"));
     }
@@ -146,8 +155,18 @@ pub struct Entry {
     pub prs: String,
 }
 
-pub fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Value {
-    let mut blocks = vec![json!({"type": "header", "text": plain("Your Slack runs")})];
+pub fn home(
+    repos: &[String],
+    branch: &str,
+    project: Option<Project<'_>>,
+    runs: &[Entry],
+    drafts: i64,
+) -> Value {
+    let heading = match project {
+        Some(project) => format!("{}  ·  Slack runs", name(project.title, 100)),
+        None => "Your Slack runs".into(),
+    };
+    let mut blocks = vec![json!({"type": "header", "text": plain(&heading)})];
     let mut new = button("new", "New run", "new");
     new["style"] = json!("primary");
     if let Some(repo) = repos.first() {
@@ -158,6 +177,9 @@ pub fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Valu
         blocks.push(context(&defaults));
     } else {
         blocks.push(context(NO_REPOS));
+    }
+    if let Some(project) = project {
+        blocks.push(context(&project.hint().replace('`', "")));
     }
     let buttons = [new, button("refresh", "Refresh", "refresh")];
     blocks.push(json!({"type": "actions", "elements": buttons}));
@@ -206,7 +228,8 @@ fn task(label: &str, example: &str, optional: bool) -> Value {
     })
 }
 
-/// Starts on `repo`, or else on the first one.
+/// Starts on `repo`, or else on the first one. Without a default `branch`, each
+/// has its own.
 pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
     let mut view = json!({
         "type": "modal", "callback_id": "new", "title": plain("New run"), "close": plain("Cancel"),
@@ -239,6 +262,13 @@ pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
     if !branch.is_empty() && branch.chars().count() <= 255 {
         base["initial_value"] = json!(branch);
     }
+    let mut base = json!({
+        "type": "input", "block_id": "branch", "label": plain("Base branch"), "element": base
+    });
+    if branch.is_empty() {
+        base["optional"] = json!(true);
+        base["hint"] = plain("Leave this empty for the branch set in the project.");
+    }
     view["blocks"] = json!([
         {
             "type": "input", "block_id": "repo", "label": plain("Repository"),
@@ -248,7 +278,7 @@ pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
                 "placeholder": plain("Choose a repository")
             }
         },
-        {"type": "input", "block_id": "branch", "label": plain("Base branch"), "element": base},
+        base,
         task("Task", "Fix the sign-in timeout, add a regression test and open a draft PR.", false)
     ]);
     view
@@ -418,6 +448,8 @@ mod tests {
             id: "run-1".into(),
             title: "Fix <@U123> sign-in".into(),
             coordinator: false,
+            project: None,
+            delegated: false,
             repo: "https://hidden-auth@github.com/acme/site.git?hidden-query".into(),
             branch: "main".into(),
             model: "hidden-model".into(),
@@ -470,7 +502,7 @@ mod tests {
 
     #[test]
     fn home_has_defaults_and_an_empty_state() {
-        let view = home(&["acme/site".into()], "main", &[], 1);
+        let view = home(&["acme/site".into()], "main", None, &[], 1);
         assert_eq!(view["type"], "home");
         let actions = &blocks(&view)[2]["elements"];
         assert_eq!(actions[0]["action_id"], "new");
@@ -481,7 +513,7 @@ mod tests {
         assert!(text.contains("1 draft reply"));
         assert!(text.contains("No runs yet"));
 
-        let empty = home(&[], "", &[], 0);
+        let empty = home(&[], "", None, &[], 0);
         assert!(empty.to_string().contains("empty folder"));
         assert_eq!(blocks(&empty)[2]["elements"][0]["action_id"], "new");
         let mut view = new_run(&[], None, "main");
@@ -527,7 +559,7 @@ mod tests {
                 prs: PR.into(),
             })
             .collect();
-        let view = home(&["acme/site".into()], "main", &entries, 2);
+        let view = home(&["acme/site".into()], "main", None, &entries, 2);
         let text = view.to_string();
         assert!(text.contains("message_mention") && text.contains("checks passed"));
         assert!(text.contains("2 draft replies"));
@@ -561,6 +593,33 @@ mod tests {
     }
 
     #[test]
+    fn the_home_of_a_project_says_how_to_reach_its_conversation() {
+        let lead = Entry {
+            run: Run {
+                coordinator: true,
+                ..run(Status::Done)
+            },
+            channel: "D1".into(),
+            thread: "10.1".into(),
+            current: true,
+            prs: String::new(),
+        };
+        let project = |conversation| Project {
+            title: "Acme",
+            conversation,
+        };
+        for (conversation, says) in [(false, "Send !project"), (true, "Send !new")] {
+            let view = home(&[], "", Some(project(conversation)), &[], 0);
+            assert_eq!(blocks(&view)[0]["text"]["text"], "Acme  ·  Slack runs");
+            assert!(view.to_string().contains(says));
+        }
+        let view = home(&[], "", Some(project(true)), &[lead], 0);
+        let text = view.to_string();
+        assert!(text.contains("Project conversation") && !text.contains("acme/site"));
+        assert!(text.contains("resume") && !text.contains("Review changes"));
+    }
+
+    #[test]
     fn new_run_shortens_labels_but_not_the_selected_values() {
         let repos: Vec<_> = (0..101)
             .map(|i| format!("org/{}-{i:03}", "界".repeat(132)))
@@ -587,12 +646,18 @@ mod tests {
         assert_eq!(branch["action_id"], "value");
         assert_eq!(branch["initial_value"], "release/next");
 
+        assert!(fields[1]["optional"].is_null());
+
         let repos = ["api".into(), "web".into()];
-        let view = new_run(&repos, Some("web"), "main");
+        let view = new_run(&repos, Some("web"), "");
         assert_eq!(
             view["blocks"][0]["element"]["initial_option"]["value"],
             "web"
         );
+        // Each repository of a project has a branch of its own.
+        let branch = &view["blocks"][1];
+        assert_eq!(branch["optional"], true);
+        assert!(branch["element"]["initial_value"].is_null());
     }
 
     #[test]

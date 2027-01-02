@@ -8,7 +8,7 @@
 //! the model only as data, with anything that could hide part of it written
 //! out, and it never decides what the user is asked.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -154,6 +154,12 @@ impl Server {
         }
     }
 
+    /// Which of the user's accounts there it is for, if they gave it a name.
+    pub fn account(&self) -> Option<&str> {
+        let (_, account) = self.url.as_deref()?.split_once('#')?;
+        Some(account)
+    }
+
     /// The command it runs, or its address, in one line, with anything that
     /// could hide part of it written out.
     pub fn describe(&self) -> String {
@@ -199,6 +205,12 @@ impl Server {
     }
 }
 
+/// Where `url` is, without what follows a `#`: that is never sent, but keeps the
+/// sign-ins of several accounts at one address apart.
+pub fn site(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(site, _)| site)
+}
+
 /// Whether `name` can name a server: words of letters and digits with a
 /// single `-` or `_` between them. Without `__`, a tool's name reads only one
 /// way.
@@ -213,6 +225,41 @@ pub fn check_name(name: &str) -> Result<()> {
         "{name:?} cannot name a server: use letters and digits, with a single - or _ between them"
     );
     Ok(())
+}
+
+/// More servers than anyone has.
+const MAX_ALLOWED: usize = 200;
+
+/// Which of the user's servers some runs may use: all of them, also those added
+/// later, or only some by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Allowed(pub Option<BTreeSet<String>>);
+
+impl Allowed {
+    pub fn only<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(Some(names.into_iter().map(str::to_owned).collect()))
+    }
+
+    pub fn is_all(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.as_ref().is_none_or(|names| names.contains(name))
+    }
+
+    /// Returns whether it was not among them before.
+    pub fn add(&mut self, name: &str) -> bool {
+        let names = self.0.as_mut();
+        names.is_some_and(|names| names.insert(name.to_owned()))
+    }
+
+    pub fn check(&self) -> Result<()> {
+        let names = self.0.iter().flatten();
+        ensure!(names.clone().count() <= MAX_ALLOWED, "choose fewer servers");
+        names.map(String::as_str).try_for_each(check_name)
+    }
 }
 
 /// Values the user typed in for `${NAME}`s, which only their own servers get.
@@ -996,7 +1043,7 @@ async fn reach(
         .build()?;
     // Given its own credentials, it needs no sign-in.
     let own = headers.contains_key(&http::header::AUTHORIZATION);
-    let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
+    let config = StreamableHttpClientTransportConfig::with_uri(site(url)).custom_headers(headers);
     let started = if let Some(bearer) = bearer {
         let signed = cloud::Signed { http: web, bearer };
         let transport = StreamableHttpClientTransport::with_client(signed, config);
@@ -1005,7 +1052,7 @@ async fn reach(
         let transport = StreamableHttpClientTransport::with_client(web, config);
         client().serve(transport).await
     } else {
-        let mut manager = AuthorizationManager::new(url).await?;
+        let mut manager = AuthorizationManager::new(site(url)).await?;
         manager.set_credential_store(SavedSignIn::new(home, url));
         manager
             .initialize_from_store()
@@ -1374,7 +1421,7 @@ async fn sign_in_to(
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let back = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let mut manager = AuthorizationManager::new(url.as_str()).await?;
+    let mut manager = AuthorizationManager::new(site(&url)).await?;
     let found = manager
         .resolve_metadata()
         .await

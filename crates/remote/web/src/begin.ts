@@ -1,6 +1,6 @@
 // Starting a run: where and with what it works.
 
-import { folders, models } from "./known.ts";
+import { folders, models, projects } from "./known.ts";
 import { isAway, tell } from "./net.ts";
 import { planned, type Wish } from "./planned.ts";
 import { go, place } from "./route.ts";
@@ -31,7 +31,10 @@ export const start = () =>
   send(
     "new",
     async ({ text, images }: Written) => {
-      const { folder, ...others } = planned(wish.get(), folders.get().now?.folders ?? [], models.get().now);
+      const all = folders.get().now?.folders ?? [];
+      const mine = projects.get().now?.projects ?? null;
+      const { folder, project, copy, model, effort } = planned(wish.get(), all, models.get().now, mine);
+      const others = { copy, model, effort, project: project?.id };
       const what = JSON.stringify([folder?.path, others, text, images.map((image) => image.length)]);
       const { sent } = wish.get();
       const id = sent?.what === what ? sent.id : newId();
@@ -42,6 +45,8 @@ export const start = () =>
         // The list may have said by now that it is there.
         if (wish.get().sent?.id !== id) return;
         if (isAway(error)) throw new Error(UNCLEAR);
+        // Its project may be gone by now.
+        void projects.learn();
         throw error;
       }
       started(id);
