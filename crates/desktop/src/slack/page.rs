@@ -1,15 +1,16 @@
 //! Where Slack works, how that is going, and what it does there.
 
 use api::slack::{Channel, Config, Status};
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::radio::Radio;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Asking, Integrations, OpenCloud, Reply, Snapshot};
+use super::{Asking, Integrations, OpenCloud, Reply, Snapshot, View};
 use crate::cloud::Reach;
 use crate::runs::Place;
 use crate::{settings, theme};
@@ -21,10 +22,20 @@ impl Integrations {
         if !self.busy && self.selected != Some(place) {
             self.reset();
             self.selected = Some(place);
-            self.choose_set_up(place);
+            self.view = View::Overview;
             self.load(window, cx);
             cx.notify();
         }
+    }
+
+    fn back_to_overview(&mut self, window: &mut Window, cx: &mut Cx) {
+        if self.busy {
+            return;
+        }
+        self.reset();
+        self.view = View::Overview;
+        self.load(window, cx);
+        cx.notify();
     }
 
     fn state(&self, place: Place, snapshot: &Snapshot, cx: &App) -> (Hsla, &'static str) {
@@ -57,54 +68,76 @@ impl Integrations {
         }
     }
 
+    fn connection_state(
+        &self,
+        place: Place,
+        project: Option<&str>,
+        status: &Status,
+        cx: &App,
+    ) -> (Hsla, &'static str) {
+        let theme = cx.theme();
+        let archived = project.is_some_and(|id| self.project_named(place, id, cx).archived);
+        if archived {
+            (theme.muted_foreground, "Paused")
+        } else if status.needs_tokens {
+            (theme.warning, "Needs tokens")
+        } else if status.connected {
+            (theme.success, "Connected")
+        } else {
+            (theme.muted_foreground, "Connecting…")
+        }
+    }
+
+    /// Segmented destination switcher (This Mac vs Cloud) with live count/status dots.
     fn places(&self, cx: &Cx) -> Div {
-        let hover = cx.theme().list_hover;
-        let row = |place, id: &'static str, name: &'static str, about: &'static str| {
-            let snapshot = match place {
-                Place::Here => &self.mac,
-                Place::Cloud => &self.cloud,
-            };
-            let (color, state) = self.state(place, snapshot, cx);
-            let radio = Radio::new(id)
-                .accessibility_label(format!("{name}, {state}"))
-                .checked(self.selected == Some(place))
-                .disabled(self.busy)
-                .on_change(cx.listener(move |this, _, window, cx| this.choose(place, window, cx)));
-            let state = h_flex()
-                .self_start()
-                .flex_none()
-                .h(px(20.))
-                .gap(px(8.))
-                .child(theme::dot(color))
-                .child(theme::note(cx).child(state));
-            // Long text does not shrink inside the radio itself.
-            let whole = div()
-                .id(name)
-                .absolute()
-                .inset(px(3.))
-                .rounded(cx.theme().radius)
-                .when(!self.busy, |whole| whole.hover(|whole| whole.bg(hover)))
-                .on_click(cx.listener(move |this, _, window, cx| this.choose(place, window, cx)));
-            div().relative().w_full().child(whole).child(
-                settings::row()
-                    .child(settings::lane(radio))
-                    .child(settings::words(name, about, cx))
-                    .child(state),
-            )
+        let place = self.place();
+        let selected_index = match place {
+            Place::Here => 0,
+            Place::Cloud => 1,
         };
-        let mac = row(
-            Place::Here,
-            "slack-mac",
-            "This Mac",
-            "Works while this Mac is awake. Only you can use it.",
+        let tab = |target: Place, name: &'static str, snapshot: &Snapshot| {
+            let (color, state) = self.state(target, snapshot, cx);
+            let count = snapshot.set_up().len();
+            let label: SharedString = match count {
+                0 => name.into(),
+                n => format!("{name} ({n})").into(),
+            };
+            let dot = (!snapshot.set_up().is_empty()
+                || (target == Place::Cloud && matches!(self.state.reach, Reach::Refused(_))))
+            .then_some(color);
+            Tab::new()
+                .label(label)
+                .aria_label(format!("{name}, {state}"))
+                .disabled(self.busy)
+                .when_some(dot, |tab, color| tab.prefix(theme::dot(color)))
+        };
+        let bar = h_flex().child(
+            TabBar::new("slack-place")
+                .segmented()
+                .small()
+                .selected_index(selected_index)
+                .child(tab(Place::Here, "This Mac", &self.mac))
+                .child(tab(Place::Cloud, "Cloud", &self.cloud))
+                .on_click(cx.listener(|this, index: &usize, window, cx| {
+                    let target = match index {
+                        1 => Place::Cloud,
+                        _ => Place::Here,
+                    };
+                    this.choose(target, window, cx);
+                })),
         );
-        let cloud = row(
-            Place::Cloud,
-            "slack-cloud",
-            "Cloud",
-            "Works even while this Mac sleeps.",
-        );
-        settings::rows([mac, cloud], cx)
+        let about = match place {
+            Place::Here => {
+                "Runs while this Mac is awake. Only you can start runs and answer approvals."
+            }
+            Place::Cloud => {
+                "Runs on your cloud server even while this Mac sleeps. Teammates can request work."
+            }
+        };
+        v_flex()
+            .gap(px(8.))
+            .child(bar)
+            .child(theme::note(cx).line_height(px(17.)).child(about))
     }
 
     /// What stands between the user and a cloud connection.
@@ -137,22 +170,499 @@ impl Integrations {
             .children(open)
     }
 
-    fn unconnected(&self, cx: &Cx) -> Div {
+    /// Overview screen: lists every configured Slack connection for the selected destination,
+    /// plus projects that don't have their own Slack yet (with quick one-click connect).
+    fn overview(&self, said: Option<Div>, cx: &Cx) -> Div {
+        let place = self.place();
+        let snapshot = self.current();
+        let set_up = snapshot.set_up();
+        if set_up.is_empty() {
+            return self.empty_overview(said, cx);
+        }
+
+        // Sort: Default (None) first, then projects alphabetically by title.
+        let mut connections: Vec<(Option<String>, &Status, SharedString)> = set_up
+            .into_iter()
+            .map(|(project, status)| {
+                let title = self.scope_title(place, project.as_deref(), cx);
+                (project.clone(), status, title)
+            })
+            .collect();
+        connections.sort_by(|a, b| match (&a.0, &b.0) {
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            _ => a.2.to_lowercase().cmp(&b.2.to_lowercase()),
+        });
+
+        let rows: Vec<Div> = connections
+            .iter()
+            .enumerate()
+            .map(|(at, (project, status, title))| {
+                self.connection_row(at, project.clone(), status, title.clone(), cx)
+            })
+            .collect();
+
+        let active_section = settings::section(
+            "Connections",
+            "Each Slack app handles either one project or all other runs. Click one to view its \
+             status, channels, or settings.",
+            None,
+            cx,
+        )
+        .child(settings::rows(rows, cx));
+
+        // Unconnected targets (other active projects, and the default Slack if not set up yet).
+        let unassigned = self.unassigned_section(cx);
+
+        v_flex()
+            .gap(px(28.))
+            .children(said)
+            .child(active_section)
+            .children(unassigned)
+    }
+
+    fn empty_overview(&self, said: Option<Div>, cx: &Cx) -> Div {
+        let has_projects = self.projects(self.place(), cx).iter().any(|p| !p.archived);
+        let intro = match has_projects {
+            true => {
+                "Connect one Slack app for all runs, or give individual projects their own Slack \
+                 app — even in different workspaces. Create an app from a pre-filled link and \
+                 paste its two tokens."
+            }
+            false => {
+                "Create a Slack app from a pre-filled link and paste its two tokens here. No \
+                 public URL or repository is required."
+            }
+        };
+        let connect = self.add_connection(true, cx);
+        let hero = theme::card(cx)
+            .p(px(16.))
+            .gap(px(12.))
+            .items_start()
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .line_height(px(20.))
+                            .child("No Slack apps connected yet"),
+                    )
+                    .child(theme::note(cx).line_height(px(18.)).child(intro)),
+            )
+            .children(connect);
+
+        let unassigned = has_projects.then(|| self.unassigned_section(cx)).flatten();
+
+        v_flex()
+            .gap(px(28.))
+            .children(said)
+            .child(hero)
+            .children(unassigned)
+            .child(example(cx))
+    }
+
+    fn connection_row(
+        &self,
+        at: usize,
+        project: Option<String>,
+        status: &Status,
+        title: SharedString,
+        cx: &Cx,
+    ) -> Div {
+        let place = self.place();
+        let theme = cx.theme();
+        let (dot_color, state_label) = self.connection_state(place, project.as_deref(), status, cx);
+        let workspace = if status.workspace.is_empty() {
+            status
+                .config
+                .as_ref()
+                .map(|c| c.team.as_str())
+                .unwrap_or("")
+        } else {
+            status.workspace.as_str()
+        };
+        let subtitle = match &status.config {
+            Some(config) => {
+                let mut bits = Vec::new();
+                if !workspace.is_empty() {
+                    bits.push(workspace.to_owned());
+                }
+                match config.channels.len() {
+                    0 => bits.push("DMs only".into()),
+                    1 => bits.push(format!(
+                        "DMs + {}",
+                        channel_name(&config.channels[0], &status.channels)
+                    )),
+                    n => bits.push(format!("DMs + {n} channels")),
+                }
+                if config.conversation && project.is_some() {
+                    bits.push("Project conversation".into());
+                }
+                if status.personal == Some(true) {
+                    bits.push("Personal sign-in".into());
+                }
+                bits.join(" · ")
+            }
+            None => String::new(),
+        };
+        let kind_badge = match &project {
+            Some(_) => "Project",
+            None => "Default",
+        };
+        let pill = div()
+            .flex_none()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .text_color(theme.muted_foreground)
+            .child(kind_badge);
+        let status_chip = h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .child(theme::dot(dot_color))
+            .child(theme::note(cx).child(state_label));
+        let open_id = SharedString::from(match &project {
+            Some(id) => format!("slack-connection-{id}"),
+            None => "slack-connection-default".to_owned(),
+        });
+        let open_target = project.clone();
+        let open = Button::new(open_id)
+            .small()
+            .outline()
+            .label("Manage")
+            .accessibility_label(format!("Manage Slack for {title}"))
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_detail(open_target.clone(), window, cx)
+            }));
+        let hover = theme.list_hover;
+        let click_target = project;
+        let whole = div()
+            .id(("slack-row", at))
+            .absolute()
+            .inset(px(3.))
+            .rounded(theme.radius)
+            .when(!self.busy, |whole| whole.hover(|whole| whole.bg(hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_detail(click_target.clone(), window, cx)
+            }));
+        let title_line = h_flex()
+            .gap(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .font_medium()
+                    .child(title),
+            )
+            .child(pill);
+        let words_col = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(title_line)
+            .when(!subtitle.is_empty(), |col| {
+                col.child(
+                    theme::note(cx)
+                        .line_height(px(17.))
+                        .truncate()
+                        .child(subtitle),
+                )
+            });
+        div().relative().w_full().child(whole).child(
+            settings::row()
+                .items_center()
+                .child(words_col)
+                .child(status_chip)
+                .child(open),
+        )
+    }
+
+    /// Projects (and optionally the default slot) that don't have a Slack app yet.
+    fn unassigned_section(&self, cx: &Cx) -> Option<Div> {
+        let current = self.current();
+        // Older server/helper only supports a single connection.
+        current.all.as_ref()?;
+        let mut free: Vec<(Option<String>, SharedString)> = self
+            .choices(cx)
+            .into_iter()
+            .filter_map(|((id, name), taken)| (!taken).then_some((id, name)))
+            .collect();
+        // When nothing at all is connected, only show projects here (the hero button handles default).
+        if current.set_up().is_empty() {
+            free.retain(|(id, _)| id.is_some());
+        }
+        if free.is_empty() {
+            return None;
+        }
+        let has_default = current.set_up().iter().any(|(p, _)| p.is_none());
+        let rows: Vec<Div> = free
+            .into_iter()
+            .map(|(id, name)| {
+                let about: SharedString = match (&id, has_default) {
+                    (None, _) => {
+                        "Handles runs that don’t belong to a project with its own Slack.".into()
+                    }
+                    (Some(_), true) => {
+                        "No dedicated Slack app yet. Connect one to start runs in this project \
+                         and DM its conversation."
+                            .into()
+                    }
+                    (Some(_), false) => {
+                        "No Slack app connected yet. DMs and mentions will run in this project."
+                            .into()
+                    }
+                };
+                let button_id = SharedString::from(match &id {
+                    Some(pid) => format!("connect-slack-{pid}"),
+                    None => "connect-slack-default".to_owned(),
+                });
+                let target = id.clone();
+                let connect = Button::new(button_id)
+                    .small()
+                    .outline()
+                    .label("Connect…")
+                    .accessibility_label(format!("Connect Slack for {name}"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_connect(target.clone(), View::Overview, window, cx)
+                    }));
+                let icon = match id {
+                    Some(_) => Extra::Folder,
+                    None => Extra::MessagesSquare,
+                };
+                settings::row()
+                    .items_center()
+                    .child(settings::lane(theme::icon(icon, cx)))
+                    .child(settings::words(name, about, cx))
+                    .child(connect)
+            })
+            .collect();
+        let (heading, about) = match current.set_up().is_empty() {
+            true => (
+                "Or connect directly to a project",
+                "A project’s own Slack app works on its workspaces and can route your DMs to its project conversation.",
+            ),
+            false => (
+                "Not connected yet",
+                "Connect a dedicated Slack app to any project, or add a default Slack for all other runs.",
+            ),
+        };
+        Some(settings::section(heading, about, None, cx).child(settings::rows(rows, cx)))
+    }
+
+    /// Detail screen for a single connection (or an empty project/default detail opened directly).
+    fn detail(&self, target: &Option<String>, said: Option<Div>, cx: &Cx) -> Div {
+        let place = self.place();
+        let title = self.scope_title(place, target.as_deref(), cx);
+        let place_label = match place {
+            Place::Here => "This Mac",
+            Place::Cloud => "Cloud",
+        };
+        let back = Button::new("slack-back")
+            .small()
+            .ghost()
+            .ml(px(-8.))
+            .icon(theme::icon(IconName::ChevronLeft, cx))
+            .label("All Slack connections")
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.back_to_overview(window, cx)));
+        let status = self
+            .current()
+            .status
+            .as_ref()
+            .filter(|_| self.current().project == *target)
+            .or_else(|| self.current().status_for(target));
+        let (state_chip, body) = match status {
+            None => (
+                None,
+                v_flex()
+                    .gap(px(12.))
+                    .children(said)
+                    .child(theme::note(cx).child("Checking Slack status…")),
+            ),
+            Some(status) => match &status.config {
+                Some(config) => {
+                    let (color, label) =
+                        self.connection_state(place, target.as_deref(), status, cx);
+                    let chip = h_flex()
+                        .flex_none()
+                        .gap(px(6.))
+                        .child(theme::dot(color))
+                        .child(theme::note(cx).child(label));
+                    (Some(chip), self.connected(status, config, said, cx))
+                }
+                None => (None, self.unconnected_detail(target.as_deref(), said, cx)),
+            },
+        };
+        let subtitle = match target {
+            Some(_) => format!("Project Slack · {place_label}"),
+            None => format!("Default Slack · {place_label}"),
+        };
+        let open_project = target.as_ref().map(|project_id| {
+            let project_id = project_id.clone();
+            Button::new("slack-open-project")
+                .small()
+                .ghost()
+                .text_color(cx.theme().muted_foreground)
+                .icon(theme::icon(Extra::Folder, cx))
+                .label("Open project")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_project_page(place, &project_id, window, cx);
+                }))
+        });
+        let header = v_flex()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(back)
+                    .children(open_project),
+            )
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .justify_between()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(20.))
+                                    .line_height(px(28.))
+                                    .font_semibold()
+                                    .child(title),
+                            )
+                            .children(state_chip),
+                    )
+                    .child(theme::note(cx).line_height(px(18.)).child(subtitle)),
+            );
+        settings::column()
+            .pb(px(40.))
+            .gap(px(24.))
+            .child(header)
+            .child(body)
+    }
+
+    fn unconnected_detail(&self, project: Option<&str>, said: Option<Div>, cx: &Cx) -> Div {
+        let place = self.place();
+        let target = project.map(str::to_owned);
+        let about: SharedString = match project {
+            Some(id) => {
+                let name = self.project_named(place, id, cx).title();
+                format!(
+                    "“{name}” doesn’t have a Slack app of its own yet. Connect one to start runs \
+                     in this project from Slack and route your DMs to its project conversation."
+                )
+                .into()
+            }
+            None => "Create a Slack app from a pre-filled link and paste its two tokens here. No \
+                     public address or repository is required."
+                .into(),
+        };
         let connect = Button::new("setup-slack")
             .small()
             .primary()
-            .label("Connect Slack…")
+            .label(match project {
+                Some(_) => "Connect a new Slack app…",
+                None => "Connect Slack…",
+            })
             .disabled(self.busy)
-            .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)));
-        let first = v_flex()
-            .items_start()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_connect(target.clone(), View::Detail(target.clone()), window, cx)
+            }));
+
+        // If connecting for a project and there are existing connections at this place,
+        // let the user reassign an existing one straight from here too.
+        let move_existing = project.and_then(|project_id| {
+            let existing: Vec<(Option<String>, SharedString, String)> = self
+                .current()
+                .set_up()
+                .into_iter()
+                .filter(|(p, s)| p.as_deref() != Some(project_id) && !s.managed)
+                .map(|(p, s)| {
+                    let label = self.scope_title(place, p.as_deref(), cx);
+                    let ws = if s.workspace.is_empty() {
+                        s.config
+                            .as_ref()
+                            .map(|c| c.team.clone())
+                            .unwrap_or_default()
+                    } else {
+                        s.workspace.clone()
+                    };
+                    ((*p).clone(), label, ws)
+                })
+                .collect();
+            if existing.is_empty() {
+                return None;
+            }
+            let to = project_id.to_owned();
+            let rows = existing
+                .into_iter()
+                .enumerate()
+                .map(|(at, (from, name, ws))| {
+                    let about = if ws.is_empty() {
+                        "Move this existing Slack app to this project instead.".to_owned()
+                    } else {
+                        format!("Workspace: {ws}. Move this app here instead.")
+                    };
+                    let to = to.clone();
+                    let use_btn = Button::new(("reuse-slack", at))
+                        .small()
+                        .outline()
+                        .label("Move here…")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_project(
+                                super::OpenSlack::Move {
+                                    place,
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }));
+                    settings::row()
+                        .items_center()
+                        .child(settings::words(name, about, cx))
+                        .child(use_btn)
+                });
+            Some(
+                settings::section(
+                    "Or move an existing Slack app here",
+                    "Each Slack app serves one target at a time. You can reassign an existing one \
+                     instead of creating a new app in Slack.",
+                    None,
+                    cx,
+                )
+                .child(settings::rows(rows, cx)),
+            )
+        });
+
+        let first = theme::card(cx)
+            .p(px(16.))
             .gap(px(12.))
-            .child(words(
-                "Create a Slack app from a link and paste its two tokens here. You don’t need a \
-                 public address or a repository.",
-            ))
+            .items_start()
+            .child(words(about))
             .child(connect);
-        v_flex().gap(px(28.)).child(first).child(example(cx))
+        v_flex()
+            .gap(px(28.))
+            .children(said)
+            .child(first)
+            .children(move_existing)
+            .child(example(cx))
     }
 
     fn connected(&self, status: &Status, config: &Config, said: Option<Div>, cx: &Cx) -> Div {
@@ -290,8 +800,11 @@ impl Integrations {
                 this.confirming = None;
                 cx.notify();
             }));
-        v_flex()
+        theme::card(cx)
+            .p(px(14.))
             .gap(px(12.))
+            .border_color(cx.theme().danger.opacity(0.4))
+            .bg(cx.theme().danger.opacity(0.05))
             .child(words(
                 "Disconnect Slack and forget its tokens and waiting requests? Runs go on, and the \
                  app stays in your workspace until you remove it there.",
@@ -475,28 +988,43 @@ impl Render for Integrations {
             return editor.render(self, cx);
         }
         let mut said = self.said(cx);
+        if let View::Detail(target) = &self.view
+            && self.selected.is_some()
+            && self.available()
+        {
+            let parts = self.detail(target, said.take(), cx);
+            return settings::scroll("integrations-scroll", &self.scroll, parts);
+        }
+        // Only offer the top-right add button when there are multiple free targets, or
+        // when the unassigned list below is unavailable (older server). Otherwise the
+        // "Not connected yet" rows below already give a direct Connect… button.
+        let free_count = self
+            .choices(cx)
+            .into_iter()
+            .filter(|(_, taken)| !taken)
+            .count();
+        let add = (!self.current().set_up().is_empty() && free_count > 1)
+            .then(|| self.add_connection(false, cx))
+            .flatten();
         let details = match &self.current().status {
             // Until the first answer it isn't known which place to show.
-            _ if self.selected.is_none() => None,
+            _ if self.selected.is_none() => Some(theme::note(cx).child("Checking Slack…")),
             _ if !self.available() => Some(self.no_cloud(cx)),
-            None => None,
-            Some(status) => Some(match &status.config {
-                // There it is said beside the button it comes from.
-                Some(config) => self.connected(status, config, said.take(), cx),
-                None => self.unconnected(cx),
-            }),
+            None => Some(theme::note(cx).child("Checking Slack…")),
+            Some(_) => Some(self.overview(said.take(), cx)),
         };
-        let parts = settings::pane(
-            "Slack",
-            "Start and review runs in Slack. Sign in separately to let your runs send messages \
-             as you.",
-            None,
-            cx,
-        )
-        .child(self.places(cx))
-        .children(self.scope(cx))
-        .children(said)
-        .children(details);
+        let parts = settings::column()
+            .pb(px(40.))
+            .gap(px(24.))
+            .child(settings::title(
+                "Slack",
+                "Start and review runs from Slack, or give individual projects their own Slack app.",
+                add,
+                cx,
+            ))
+            .child(self.places(cx))
+            .children(said)
+            .children(details);
         settings::scroll("integrations-scroll", &self.scroll, parts)
     }
 }

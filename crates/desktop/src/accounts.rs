@@ -22,7 +22,7 @@ use crate::remote::Remote;
 use crate::runs::Place;
 use crate::settings::{self, CloudSettings, ReviewerSettings};
 use crate::share::Sharing;
-use crate::slack::{Integrations, OpenCloud};
+use crate::slack::{Integrations, OpenCloud, OpenSlack};
 use crate::theme;
 
 gpui_kit::actions!([OpenSettings, CloseSettings]);
@@ -30,6 +30,7 @@ gpui_kit::actions!([OpenSettings, CloseSettings]);
 #[derive(Default)]
 pub(crate) struct Settings {
     window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
+    home: Option<AnyWindowHandle>,
     opening: bool,
     labels: ByProvider<Option<SharedString>>,
     reading: ByProvider<Option<Task<()>>>,
@@ -107,6 +108,11 @@ struct SettingsWindow {
 }
 
 impl Main {
+    /// The main window handle that opened Settings, if any.
+    pub(crate) fn settings_home(&self) -> Option<AnyWindowHandle> {
+        self.settings.home
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_at(None, None, window, cx);
     }
@@ -114,13 +120,11 @@ impl Main {
     /// What is set up of a project's own Slack there, or the way to do that.
     pub(crate) fn slack_settings(
         &mut self,
-        place: Place,
-        project: String,
+        action: OpenSlack,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let slack = Some((place, project));
-        self.settings_at(Some(Pane::Integrations), slack, window, cx);
+        self.settings_at(Some(Pane::Integrations), Some(action), window, cx);
     }
 
     #[cfg(target_os = "macos")]
@@ -131,7 +135,7 @@ impl Main {
     fn settings_at(
         &mut self,
         pane: Option<Pane>,
-        slack: Option<(Place, String)>,
+        slack: Option<OpenSlack>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -168,6 +172,7 @@ impl Main {
         }
         self.settings.opening = true;
         let home = window.window_handle();
+        self.settings.home = Some(home);
         let main = cx.entity();
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(840.), px(610.)), cx)),
@@ -204,6 +209,7 @@ impl Main {
                     this.main
                         .update(cx, |app, _| {
                             app.settings.window = None;
+                            app.settings.home = None;
                             app.settings.confirming = None;
                             app.settings.labels = ByProvider::default();
                             app.settings.reading = ByProvider::default();
@@ -720,14 +726,9 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn show_slack(
-        &self,
-        slack: Option<(Place, String)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let (Some((place, project)), Some(view)) = (slack, &self.integrations) {
-            view.update(cx, |view, cx| view.show_project(place, project, window, cx));
+    fn show_slack(&self, slack: Option<OpenSlack>, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(action), Some(view)) = (slack, &self.integrations) {
+            view.update(cx, |view, cx| view.show_project(action, window, cx));
         }
     }
 

@@ -10,10 +10,12 @@ mod workspaces;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use api::automation::Target;
-use gpui_kit::component::button::Button;
+use api::slack::{Connection as SlackConnection, Status as SlackStatus};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -149,6 +151,23 @@ impl Store {
             Place::Cloud => told(self.server()?.organize_project(change).await),
         }
     }
+
+    async fn slack(&self, project: &str) -> Result<SlackStatus> {
+        match self.place {
+            Place::Here => Ok(self.service.slack(Some(project)).await?),
+            Place::Cloud => Ok(self.server()?.slack(Some(project)).await?),
+        }
+    }
+
+    async fn slack_connections(&self) -> Result<Option<Vec<SlackConnection>>> {
+        match self.place {
+            Place::Here => Ok(self.service.slack_connections().await?),
+            Place::Cloud => match self.server()?.slack_connections().await {
+                Err(error) if error.code == api::Code::NotFound => Ok(None),
+                other => Ok(other.map(Some)?),
+            },
+        }
+    }
 }
 
 fn told(result: Result<Project, api::Error>) -> Result<Project> {
@@ -159,6 +178,17 @@ fn told(result: Result<Project, api::Error>) -> Result<Project> {
         ),
         other => Ok(other?),
     }
+}
+
+/// Cached Slack state for this project, read quietly in the background.
+#[derive(Default)]
+struct SlackInfo {
+    /// `None` while the first read is still in flight.
+    status: Option<SlackStatus>,
+    /// All connections at this destination, used to offer moving an existing app.
+    all: Option<Vec<SlackConnection>>,
+    error: Option<SharedString>,
+    reading: Option<Task<()>>,
 }
 
 pub(crate) struct Page {
@@ -194,6 +224,8 @@ pub(crate) struct Page {
     // When the run changes, its last diff is no longer a reason to review it.
     changes: HashMap<String, (i64, Option<overview::Changes>)>,
     checking: Option<Task<()>>,
+    slack: SlackInfo,
+    _watching_slack: Task<()>,
 }
 
 struct Open {
@@ -318,6 +350,17 @@ impl Main {
                 },
             )
             .detach();
+            let watching_slack = cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let alive = this.update_in(cx, |this, window, cx| {
+                        this.read_slack(window, cx);
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
             let mut page = Page {
                 main: main.downgrade(),
                 store,
@@ -344,6 +387,8 @@ impl Main {
                 schedules: None,
                 changes: HashMap::new(),
                 checking: None,
+                slack: SlackInfo::default(),
+                _watching_slack: watching_slack,
             };
             page.open(window, cx);
             page
@@ -401,6 +446,7 @@ impl Page {
         }
         if tab == WORKSPACES {
             self.read_servers();
+            self.read_slack(window, cx);
         }
         if tab == AUTOMATIONS
             && self.schedules.is_none()
@@ -503,6 +549,42 @@ impl Page {
         if self.tab == OVERVIEW {
             self.check_changes(false, cx);
         }
+        self.read_slack(window, cx);
+    }
+
+    /// Refresh the live Slack connection info for this project without blocking the page.
+    pub(crate) fn read_slack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.project.as_ref().and_then(|p| p.id.clone()) else {
+            return;
+        };
+        if self.slack.reading.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let work = tokio::spawn(async move {
+            let status = store.slack(&project_id).await?;
+            let all = store.slack_connections().await.ok().flatten();
+            Ok::<_, anyhow::Error>((status, all))
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).flatten();
+            this.update(cx, |this, cx| {
+                this.slack.reading = None;
+                match result {
+                    Ok((status, all)) => {
+                        this.slack.status = Some(status);
+                        this.slack.all = all;
+                        this.slack.error = None;
+                    }
+                    Err(error) => {
+                        this.slack.error = Some(format!("{error:#}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.slack.reading = Some(task);
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -792,6 +874,75 @@ impl Page {
             .on_click(cx.listener(|this, at: &usize, window, cx| this.select(*at, window, cx)))
     }
 
+    fn slack_badge(&self, cx: &Context<Self>) -> Option<Button> {
+        let id = self.project.as_ref()?.id.clone()?;
+        if self.project.as_ref().is_some_and(|p| p.name.is_empty()) {
+            return None;
+        }
+        let status = self.slack.status.as_ref()?;
+        let place = self.store.place;
+        let archived = self.project.as_ref().is_some_and(|p| p.archived);
+        let theme = cx.theme();
+        match &status.config {
+            Some(config) => {
+                let (dot, state) = if archived {
+                    (theme.muted_foreground, "Paused")
+                } else if status.needs_tokens {
+                    (theme.warning, "Needs tokens")
+                } else if status.connected {
+                    (theme.success, "Connected")
+                } else {
+                    (theme.muted_foreground, "Connecting…")
+                };
+                let ws = if status.workspace.is_empty() {
+                    config.team.as_str()
+                } else {
+                    status.workspace.as_str()
+                };
+                let label: SharedString = if ws.is_empty() {
+                    "Slack".into()
+                } else {
+                    format!("Slack · {ws}").into()
+                };
+                let tip: SharedString = format!("Project Slack ({state}) — click to manage").into();
+                Some(
+                    Button::new("project-header-slack")
+                        .small()
+                        .ghost()
+                        .text_color(theme.muted_foreground)
+                        .child(h_flex().gap(px(6.)).child(theme::dot(dot)).child(label))
+                        .accessibility_label(format!(
+                            "Slack: {state}. Manage Slack for {}",
+                            self.name
+                        ))
+                        .tooltip(tip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let action = crate::slack::OpenSlack::Show(place, id.clone());
+                            this.main
+                                .update(cx, |main, cx| main.slack_settings(action, window, cx))
+                                .ok();
+                        })),
+                )
+            }
+            None => Some(
+                Button::new("project-header-slack")
+                    .small()
+                    .ghost()
+                    .text_color(theme.muted_foreground)
+                    .icon(theme::icon(gpui_kit::assets::IconName::Plug, cx))
+                    .label("Add Slack")
+                    .accessibility_label(format!("Connect Slack for {}", self.name))
+                    .tooltip("Connect a dedicated Slack app for this project")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let action = crate::slack::OpenSlack::Connect(place, id.clone());
+                        this.main
+                            .update(cx, |main, cx| main.slack_settings(action, window, cx))
+                            .ok();
+                    })),
+            ),
+        }
+    }
+
     fn heading(&self, app: &Main, cx: &Context<Self>) -> Div {
         let about = div()
             .truncate()
@@ -799,7 +950,13 @@ impl Page {
             .line_height(px(20.))
             .text_color(cx.theme().muted_foreground)
             .child(self.about());
-        let title = settings::title(self.name.clone(), "", Some(self.new_run(cx)), cx).child(about);
+        let actions = h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .children(self.slack_badge(cx))
+            .child(self.new_run(cx))
+            .into_any_element();
+        let title = settings::title(self.name.clone(), "", Some(actions), cx).child(about);
         v_flex()
             .flex_none()
             .border_b_1()

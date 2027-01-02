@@ -700,21 +700,23 @@ impl Editor {
                 cx.write_to_clipboard(ClipboardItem::new_string(manifest.clone()));
                 this.change(cx, |editor| editor.copied = true);
             }));
+        let unique_notice = taken.then(|| {
+            theme::notice(
+                Icon::new(IconName::Info),
+                cx.theme().muted_foreground,
+                format!(
+                    "Slack requires a separate app per connection, so this one is pre-named “{name}”."
+                ),
+                cx,
+            )
+        });
         v_flex()
             .gap(px(12.))
             .child(guide(
                 "Slack opens with the name and permissions filled in. Pick your workspace, then choose *Next* and *Create*.",
                 cx,
             ))
-            .children(taken.then(|| {
-                note(
-                    format!(
-                        "You already have a Slack app, and each needs its own. This one is named \
-                         {name}."
-                    ),
-                    cx,
-                )
-            }))
+            .children(unique_notice)
             .child(settings::rows(self.drafts(page, cx), cx))
             .child(h_flex().flex_wrap().gap(px(8.)).child(create).child(copy))
             .children(self.copied.then(|| {
@@ -973,10 +975,10 @@ impl Editor {
         let works = match names.is_empty() {
             true => format!(
                 "“{title}” has no {what} that runs from Slack can work on, so each starts in an \
-                 empty one. Add one on the project’s page."
+                 empty folder. You can attach one later on the project’s Workspaces tab."
             ),
             false => format!(
-                "Runs work on what “{title}” has: {}. Change that on the project’s page.",
+                "Runs started from this Slack automatically use the workspaces of “{title}”: {}.",
                 names.join(", ")
             ),
         };
@@ -990,6 +992,22 @@ impl Editor {
                  conversation instead."
             }
         };
+        let works_row = settings::row()
+            .child(settings::lane(theme::icon(
+                match self.place {
+                    Place::Here => Extra::Folder,
+                    Place::Cloud => Extra::FolderGit2,
+                },
+                cx,
+            )))
+            .child(settings::words(
+                match names.is_empty() {
+                    true => "Project workspaces (none yet)".into(),
+                    false => format!("Project workspaces ({})", names.len()),
+                },
+                works,
+                cx,
+            ));
         let conversation = toggle(
             "slack-conversation",
             "Send my DMs to the project conversation",
@@ -999,10 +1017,7 @@ impl Editor {
             |editor, on| editor.conversation = on,
             cx,
         );
-        v_flex()
-            .gap(px(12.))
-            .child(note(works, cx))
-            .child(settings::rows([conversation], cx))
+        settings::rows([works_row, conversation], cx)
     }
 
     fn repositories(&self, busy: bool, cx: &Cx) -> Div {
@@ -1087,6 +1102,10 @@ impl Editor {
             None => (work, String::new()),
         };
         let about = format!("{about}{whose}, in the {} workspace.", status.workspace);
+        let heading: SharedString = match &self.project {
+            Some(project) => format!("Slack settings for “{}”", project.title()).into(),
+            None => "Slack settings".into(),
+        };
         let tokens = disclosure(
             "slack-tokens",
             "Replace tokens",
@@ -1095,7 +1114,7 @@ impl Editor {
             |editor| &mut editor.show_tokens,
             cx,
         );
-        settings::pane("Slack settings", about, None, cx)
+        settings::pane(heading, about, None, cx)
             .child(settings::section(work, "", None, cx).child(self.repositories(page.busy, cx)))
             .child(
                 settings::section("Channels", CHANNELS, None, cx)
@@ -1123,13 +1142,26 @@ impl Editor {
     }
 
     fn steps(&self, at: Step, page: &Integrations, status: &Status, cx: &Cx) -> Div {
+        let place_label = match self.place {
+            Place::Here => "This Mac",
+            Place::Cloud => "Cloud",
+        };
+        let heading: SharedString = match &self.project {
+            Some(project) => format!("Connect Slack for “{}”", project.title()).into(),
+            None => "Connect Slack".into(),
+        };
         let about = match self.place {
             Place::Here => {
-                "Nothing is saved until the last step, and then in a file only your user account \
-                 can read."
+                format!(
+                    "{place_label} · Nothing is saved until the last step, and then in a file \
+                     only your user account can read."
+                )
             }
             Place::Cloud => {
-                "Nothing is saved until the last step. Your server keeps the tokens encrypted."
+                format!(
+                    "{place_label} · Nothing is saved until the last step. Your server keeps the \
+                     tokens encrypted."
+                )
             }
         };
         let rows = Step::ALL.map(|step| {
@@ -1148,7 +1180,7 @@ impl Editor {
             self.row(step, at, body, page.busy, cx)
         });
         // The steps are one list, so they are closer to what is over them.
-        settings::pane("Connect Slack", about, None, cx)
+        settings::pane(heading, about, None, cx)
             .gap(px(20.))
             .child(v_flex().children(rows))
     }
@@ -1187,11 +1219,7 @@ impl Editor {
             .ghost()
             .label("Cancel")
             .disabled(page.busy)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.reset();
-                this.load(window, cx);
-                cx.notify();
-            }));
+            .on_click(cx.listener(|this, _, window, cx| this.close_form(window, cx)));
         let next = Button::new("next-slack")
             .small()
             .map(|button| match self.step {

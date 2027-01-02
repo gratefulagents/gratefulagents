@@ -22,6 +22,21 @@ use editor::Editor;
 
 pub(crate) struct OpenCloud;
 
+/// What to show when Slack settings are opened from a project page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenSlack {
+    /// Show the project's Slack (or its empty detail page if none is set up).
+    Show(Place, String),
+    /// Start connecting a new Slack app for the project right away.
+    Connect(Place, String),
+    /// Ask to move an existing connection to this project.
+    Move {
+        place: Place,
+        from: Option<String>,
+        to: String,
+    },
+}
+
 enum At {
     Mac(Service),
     Cloud(api::Client),
@@ -108,6 +123,20 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// The status of `project`, if known from the current read or the list.
+    fn status_for(&self, project: &Option<String>) -> Option<&Status> {
+        if self.project == *project
+            && let Some(status) = &self.status
+        {
+            return Some(status);
+        }
+        self.all
+            .as_ref()?
+            .iter()
+            .find(|one| one.project == *project)
+            .map(|one| &one.status)
+    }
+
     /// What is set up there, and the project that each is for.
     fn set_up(&self) -> Vec<(&Option<String>, &Status)> {
         match &self.all {
@@ -142,6 +171,15 @@ impl Snapshot {
         self.reading = None;
         self.error = None;
     }
+}
+
+/// Which screen of the Slack settings pane is on view.
+#[derive(Clone, PartialEq, Eq)]
+enum View {
+    /// All connections at the selected destination, plus a way to add one.
+    Overview,
+    /// One connection: either `Some(id)` for a project or `None` for the general Slack.
+    Detail(Option<String>),
 }
 
 fn first_place(mac: &Snapshot, cloud: &Snapshot) -> Place {
@@ -224,8 +262,15 @@ pub(crate) struct Integrations {
     mac: Snapshot,
     cloud: Snapshot,
     selected: Option<Place>,
+    view: View,
     editor: Option<Editor>,
     personal: Option<personal::Form>,
+    /// Open the setup wizard once the selected target's status finishes loading.
+    pending_connect: Option<(Place, Option<String>)>,
+    /// Open a move confirmation once the source connection finishes loading.
+    pending_move: Option<(Place, Option<String>, Option<String>)>,
+    /// Remember whether the user opened the setup wizard from Overview or Detail.
+    return_view: Option<View>,
     scroll: ScrollHandle,
     busy: bool,
     confirming: Option<Asking>,
@@ -261,6 +306,7 @@ impl Integrations {
                         this.cloud = Snapshot::default();
                         if this.selected == Some(Place::Cloud) {
                             this.busy = false;
+                            this.view = View::Overview;
                             this.reset();
                         }
                     }
@@ -298,8 +344,12 @@ impl Integrations {
             mac: Snapshot::default(),
             cloud: Snapshot::default(),
             selected: None,
+            view: View::Overview,
             editor: None,
             personal: None,
+            pending_connect: None,
+            pending_move: None,
+            return_view: None,
             scroll: ScrollHandle::new(),
             busy: false,
             confirming: None,
@@ -319,7 +369,6 @@ impl Integrations {
         if !waiting || !self.mac.set_up().is_empty() {
             let place = first_place(&self.mac, &self.cloud);
             self.selected = Some(place);
-            self.choose_set_up(place);
         }
     }
 
@@ -375,9 +424,27 @@ impl Integrations {
         self.scroll.set_offset(Point::default());
         self.editor = None;
         self.personal = None;
+        self.pending_connect = None;
+        self.pending_move = None;
+        self.return_view = None;
         self.confirming = None;
         self.problem = None;
         self.note = None;
+    }
+
+    /// Return from the editor/personal form to where the user came from.
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self.return_view.take();
+        self.busy = false;
+        self.reset();
+        if let Some(back) = back {
+            self.view = back;
+            if let View::Detail(project) = &self.view {
+                self.snapshot(self.place()).project = project.clone();
+            }
+        }
+        self.load(window, cx);
+        cx.notify();
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -399,7 +466,7 @@ impl Integrations {
         let work = tokio::spawn(async move { read(&target).await });
         let reading = cx.spawn_in(window, async move |this, cx| {
             let result = work.await.unwrap_or_else(|_| Err(failed()));
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let snapshot = this.snapshot(place);
                 snapshot.reading = None;
                 match result {
@@ -421,16 +488,55 @@ impl Integrations {
                             ) =>
                     {
                         *snapshot = Snapshot::default();
+                        if this.place() == place && matches!(this.view, View::Detail(Some(_))) {
+                            this.view = View::Overview;
+                        }
                     }
                     Err(error) => snapshot.error = Some(problem(place, error, false)),
                 }
                 this.choose_first();
+                this.finish_pending(place, window, cx);
                 cx.notify();
             })
             .ok();
         });
         self.snapshot(place).reading = Some(reading);
         cx.notify();
+    }
+
+    /// Carry out a connect or move that was asked for before status arrived.
+    fn finish_pending(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected != Some(place)
+            || self.busy
+            || self.editor.is_some()
+            || self.personal.is_some()
+        {
+            return;
+        }
+        if let Some((wanted, project)) = self.pending_connect.clone()
+            && wanted == place
+            && self.current().project == project
+            && let Some(status) = self.current().status.as_ref()
+        {
+            let open = status.config.is_none() && !status.managed;
+            self.pending_connect = None;
+            if open {
+                let back = self.return_view.clone().unwrap_or(View::Overview);
+                self.open_editor(back, window, cx);
+            }
+        }
+        if let Some((wanted, from, to)) = self.pending_move.clone()
+            && wanted == place
+            && self.current().project == from
+            && let Some(status) = self.current().status.as_ref()
+        {
+            let movable = status.config.is_some() && !status.managed;
+            self.pending_move = None;
+            if movable {
+                self.view = View::Detail(from);
+                self.confirming = Some(Asking::Move(to));
+            }
+        }
     }
 
     fn work<F, Fut>(&mut self, window: &mut Window, cx: &mut Context<Self>, start: F)
@@ -467,12 +573,14 @@ impl Integrations {
                 match result {
                     Ok(Reply::Moved(to, status)) => {
                         this.reset();
+                        this.view = View::Detail(to.clone());
                         this.snapshot(place).saved(to, status);
                         let name = this.project(cx).map(|project| project.title());
                         this.note = Some(match name {
-                            Some(name) => format!("This Slack is only for “{name}” now.").into(),
-                            None => "This Slack is for all other runs now.".into(),
+                            Some(name) => format!("Now connected to “{name}”.").into(),
+                            None => "Now used as the default Slack for all other runs.".into(),
                         });
+                        this.notify_project_page(cx);
                     }
                     Ok(Reply::Changed(status)) => {
                         let new = this
@@ -482,19 +590,22 @@ impl Integrations {
                             .is_some_and(|s| s.config.is_none());
                         this.reset();
                         if status.config.is_none() {
+                            this.view = View::Overview;
                             this.note =
                                 Some("Disconnected. Your existing runs are unchanged.".into());
                         } else if let Some(config) = status.config.as_ref().filter(|_| new) {
+                            this.view = View::Detail(this.current().project.clone());
                             let what = match config.conversation {
                                 true => "talk to the project conversation",
                                 false => "start your first run",
                             };
                             this.note = Some(
-                                format!("Slack is set up. Open it and send gratefulagents a message to {what}.").into(),
+                                format!("Slack is connected. Open it and message gratefulagents to {what}.").into(),
                             );
                         }
                         let snapshot = this.snapshot(place);
                         snapshot.saved(snapshot.project.clone(), status);
+                        this.notify_project_page(cx);
                     }
                     Ok(Reply::Tested(check)) => {
                         if let Some(editor) = &mut this.editor {
@@ -606,11 +717,18 @@ impl Integrations {
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self.view.clone();
+        self.open_editor(back, window, cx);
+    }
+
+    fn open_editor(&mut self, return_view: View, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.available() {
             return;
         }
         self.reset();
+        self.return_view = Some(return_view);
         let Some(status) = self.current().status.as_ref().filter(|s| !s.managed) else {
+            self.return_view = None;
             return;
         };
         let saved = status.config.is_some();
@@ -621,6 +739,28 @@ impl Integrations {
             self.list(window, cx);
         }
         cx.notify();
+    }
+
+    /// Refresh the open project page right away when Slack connections change in Settings.
+    fn notify_project_page(&self, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else {
+            return;
+        };
+        let Some(home) = main.read(cx).settings_home() else {
+            return;
+        };
+        let page = main
+            .read(cx)
+            .page
+            .as_ref()
+            .and_then(|(_, view)| view.clone().downcast::<crate::projects::Page>().ok());
+        let Some(page) = page else {
+            return;
+        };
+        home.update(cx, |_, window, cx| {
+            page.update(cx, |page, cx| page.read_slack(window, cx));
+        })
+        .ok();
     }
 }
 

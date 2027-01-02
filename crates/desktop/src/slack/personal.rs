@@ -211,12 +211,7 @@ impl Form {
             .small()
             .ghost()
             .label("Cancel")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.busy = false;
-                this.reset();
-                this.load(window, cx);
-                cx.notify();
-            }));
+            .on_click(cx.listener(|this, _, window, cx| this.close_form(window, cx)));
         let scopes = SCOPES.replace(',', ", ").into();
         settings::section(heading, about, None, cx)
             .child(h_flex().child(open))
