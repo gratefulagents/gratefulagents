@@ -3,8 +3,8 @@
 
 use runner_core::event::{Answer, Answerer};
 use runner_core::model::RunModel;
-use runner_core::project::{self, Candidate, MAX_REVIEWED, Scope};
-use runner_core::review::{Guidance, Instructions, guidance};
+use runner_core::project::{self, Candidate, MAX_REVIEWED, Reviewed, Scope};
+use runner_core::review::{Guidance, Instructions, Review, guidance};
 
 use super::*;
 
@@ -125,7 +125,7 @@ impl RunSetup {
         })
     }
 
-    async fn reserve(&self, call_id: &str, action: &Action) -> Result<Snapshot> {
+    async fn reserve(&self, call_id: &str, action: &Action) -> Result<Option<Snapshot>> {
         let mut tx = self
             .service
             .0
@@ -136,7 +136,7 @@ impl RunSetup {
         let project = self.active(&mut tx, true).await?;
         let before = self.snapshot(&mut tx, &project, action).await?;
         let user =
-            project::proposal(&before.events, call_id, action).context("No current request.")?;
+            project::proposal(&before.events, call_id, action).map_err(anyhow::Error::msg)?;
         // One that failed or was interrupted counts too.
         let claim = sqlx::query(
             "INSERT INTO project_reviews (run_id, user_seq, call_id) SELECT $1, $2, $3
@@ -149,19 +149,27 @@ impl RunSetup {
         .bind(MAX_REVIEWED as i64)
         .execute(&mut *tx)
         .await?;
-        ensure!(claim.rows_affected() == 1, "Already reviewed.");
+        if claim.rows_affected() != 1 {
+            return Ok(None);
+        }
         tx.commit().await?;
-        Ok(before)
+        Ok(Some(before))
     }
 
-    pub(crate) async fn review_action(&self, call_id: &str, action: &Action) -> Result<Vec<Event>> {
-        let Ok(before) = self.reserve(call_id, action).await else {
-            return Ok(Vec::new());
+    pub(crate) async fn review_action(&self, call_id: &str, action: &Action) -> Result<Reviewed> {
+        let before = match self.reserve(call_id, action).await {
+            Ok(Some(before)) => before,
+            Ok(None) => return Ok(Reviewed::limit()),
+            Err(_) => {
+                return Ok(Reviewed::ask(
+                    "The reviewer couldn’t verify a new request for this project action.",
+                ));
+            }
         };
         let inner = &self.service.0;
         let stop = if let Action::Stop { run } = action {
             let Some(turn) = lock(&inner.running).get(run).cloned() else {
-                return Ok(Vec::new());
+                return Ok(Reviewed::ask("The run to stop is no longer active."));
             };
             Some(turn)
         } else {
@@ -181,7 +189,7 @@ impl RunSetup {
             data: Some(&inner.home),
             ..Default::default()
         };
-        let Some(answer) = project::review(
+        let review = project::review(
             &model,
             &before.events,
             call_id,
@@ -190,9 +198,11 @@ impl RunSetup {
             instructions,
             &self.running.cancel,
         )
-        .await
-        else {
-            return Ok(Vec::new());
+        .await;
+        let answer = match review {
+            Some(Review::Answered(answer)) => answer,
+            Some(Review::Ask(why)) => return Ok(Reviewed::ask(why)),
+            _ => return Ok(Reviewed::unavailable()),
         };
         let Event::Answered {
             by: Answerer::Reviewer,
@@ -201,10 +211,10 @@ impl RunSetup {
             ..
         } = &answer
         else {
-            return Ok(Vec::new());
+            return Ok(Reviewed::unavailable());
         };
-        if id != call_id {
-            return Ok(Vec::new());
+        if id != call_id || *decision == Answer::Always {
+            return Ok(Reviewed::unavailable());
         }
         let allow = *decision == Answer::Once;
         let after = before.events.len() as i64;
@@ -215,7 +225,7 @@ impl RunSetup {
         };
         let mut tx = inner.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let Ok(project) = verified.current(self, &mut tx).await else {
-            return Ok(Vec::new());
+            return Ok(Reviewed::changed());
         };
         let saved = match action {
             _ if !allow => verified.save(self, tx, String::new()).await?,
@@ -239,7 +249,7 @@ impl RunSetup {
                     .is_some_and(|now| Arc::ptr_eq(now, &turn))
                     || turn.cancel.is_cancelled()
                 {
-                    return Ok(Vec::new());
+                    return Ok(Reviewed::changed());
                 }
                 let target = verified.before.target.as_ref().context(NO_TARGET)?;
                 let reply = action.reply(run, &target.0.title);
@@ -265,14 +275,14 @@ impl RunSetup {
                     .map(|(_, e)| e)
                     .collect()
             }
-            _ => return Ok(Vec::new()),
+            _ => return Ok(Reviewed::unavailable()),
         };
         *lock(&self.running.reply) = crate::Reply {
             after: after + saved.len() as i64,
             ..Default::default()
         };
         inner.changed(&self.run.id);
-        Ok(saved)
+        Ok(Reviewed::Saved(saved))
     }
 }
 

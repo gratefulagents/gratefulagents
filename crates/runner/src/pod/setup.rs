@@ -15,7 +15,7 @@ use runner_core::Provider;
 use runner_core::event::Place;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
 use runner_core::model::ModelChoice;
-use runner_core::project::{Action, Notes, Workspace};
+use runner_core::project::{Action, Notes, Reviewed, Workspace};
 use runner_core::rules::Rule;
 use runner_core::setup::{Change, Defaults, LEFT_OUT, Schedule, Setup};
 use runner_core::skills::{self, Skill};
@@ -143,11 +143,7 @@ impl Setup for PodSetup {
         &self.project_workspaces
     }
 
-    async fn review_project(
-        &self,
-        call_id: &str,
-        action: &Action,
-    ) -> Result<Vec<runner_core::event::Event>> {
+    async fn review_project(&self, call_id: &str, action: &Action) -> Result<Reviewed> {
         Ok(self.client.review_project(call_id, action).await?)
     }
 

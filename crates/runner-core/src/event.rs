@@ -80,8 +80,11 @@ pub enum Event {
         tool: String,
         /// Exactly what they would allow: a command, or the files to change.
         scope: String,
-        /// Why, as the user is told.
+        /// The question, including any justification the agent supplied.
         reason: String,
+        /// Why review passed this decision to the user. Never permission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewer: Option<String>,
         /// The names of values the user is asked to type in with their
         /// answer. The values never reach the run.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1107,6 +1110,7 @@ mod tests {
             tool: "shell".into(),
             scope: scope.into(),
             reason: String::new(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         let answered = |id: &str, answer| Event::Answered {
@@ -1257,6 +1261,7 @@ mod tests {
             tool: "shell".into(),
             scope: "push".into(),
             reason: String::new(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         let theirs = Event::Subagent {

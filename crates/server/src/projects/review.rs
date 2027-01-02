@@ -8,8 +8,8 @@ use api::{Code, Result, Runner, Server, Status, project::Call, repository};
 use rig_core::providers::auth::AuthContext;
 use runner_core::event::{Answer, Answerer, Event, Place, is_report};
 use runner_core::model::RunModel;
-use runner_core::project::{self, Action, Candidate, MAX_REVIEWED, Scope, Workspace};
-use runner_core::review::{Guidance, Instructions};
+use runner_core::project::{self, Action, Candidate, MAX_REVIEWED, Reviewed, Scope, Workspace};
+use runner_core::review::{Guidance, Instructions, Review, TIMED_OUT};
 use runner_core::{Provider, RejectedToken, Tokens};
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -46,7 +46,7 @@ async fn proposal(tx: &mut Tx, runner: &Runner, after: i64, call: &Call) -> Resu
     let events = super::history(tx, own.id).await?;
     let before = events.get(..after as usize).ok_or_else(api::not_allowed)?;
     let user_seq =
-        project::proposal(before, &call.call_id, &call.action).ok_or_else(api::not_allowed)?;
+        project::proposal(before, &call.call_id, &call.action).map_err(|_| api::not_allowed())?;
     Ok(Proposal {
         own,
         project,
@@ -57,10 +57,10 @@ async fn proposal(tx: &mut Tx, runner: &Runner, after: i64, call: &Call) -> Resu
 
 /// The original proposal has already been checked against the exact prefix
 /// ending at `after`. Replay only our own committed pair, never a pod's log.
-async fn replay(tx: &mut Tx, request: &Proposal, after: i64, call: &Call) -> Result<Vec<Event>> {
+async fn replay(tx: &mut Tx, request: &Proposal, after: i64, call: &Call) -> Result<Reviewed> {
     let suffix = &request.events[after as usize..];
     if suffix.len() != 2 {
-        return Ok(Vec::new());
+        return Ok(Reviewed::changed());
     }
     let answered: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM project_reviews WHERE run_id = $1 AND user_seq = $2 \
@@ -75,9 +75,9 @@ async fn replay(tx: &mut Tx, request: &Proposal, after: i64, call: &Call) -> Res
     .await
     .map_err(db)?;
     Ok(if answered {
-        suffix.to_vec()
+        Reviewed::Saved(suffix.to_vec())
     } else {
-        Vec::new()
+        Reviewed::changed()
     })
 }
 
@@ -262,7 +262,7 @@ async fn ask(
     request: &Proposal,
     call: &Call,
     snapshot: &Snapshot,
-) -> Option<Event> {
+) -> Option<Review> {
     #[cfg(not(any(test, feature = "testing")))]
     let http = runner_core::model::http().ok()?;
     #[cfg(any(test, feature = "testing"))]
@@ -292,7 +292,7 @@ async fn ask(
     );
     tokio::time::timeout(Duration::from_secs(90), review)
         .await
-        .ok()?
+        .unwrap_or_else(|_| Some(Review::Ask(TIMED_OUT.into())))
 }
 
 async fn try_review(
@@ -300,7 +300,7 @@ async fn try_review(
     runner: &Runner,
     after: i64,
     call: Call,
-) -> Result<Vec<Event>> {
+) -> Result<Reviewed> {
     let mut tx = runs::begin(&server.0.pool).await?;
     let request = proposal(&mut tx, runner, after, &call).await?;
     if request.events.len() as i64 != after {
@@ -336,18 +336,20 @@ async fn try_review(
     .await
     .map_err(db)?;
     if reserved.rows_affected() != 1 {
-        return Ok(Vec::new());
+        return Ok(Reviewed::limit());
     }
     let before = snapshot(&mut tx, server, &request, &call).await;
     runs::commit(tx).await?;
     let before = before?;
-    let Some(answer) = ask(server, &request, &call, &before).await else {
-        return Ok(Vec::new());
+    let answer = match ask(server, &request, &call, &before).await {
+        Some(Review::Answered(answer)) => answer,
+        Some(Review::Ask(why)) => return Ok(Reviewed::ask(why)),
+        _ => return Ok(Reviewed::unavailable()),
     };
     let mut tx = runs::begin(&server.0.pool).await?;
     let current = proposal(&mut tx, runner, after, &call).await?;
     if current != request || snapshot(&mut tx, server, &current, &call).await? != before {
-        return Ok(Vec::new());
+        return Ok(Reviewed::changed());
     }
     let Event::Answered {
         by: Answerer::Reviewer,
@@ -356,10 +358,10 @@ async fn try_review(
         ..
     } = &answer
     else {
-        return Ok(Vec::new());
+        return Ok(Reviewed::unavailable());
     };
     if call_id != &call.call_id {
-        return Ok(Vec::new());
+        return Ok(Reviewed::unavailable());
     }
     let reply = match decision {
         Answer::Once => {
@@ -368,7 +370,7 @@ async fn try_review(
             super::dispatch(&mut tx, own, &project, &call.action, events).await?
         }
         Answer::No => String::new(),
-        Answer::Always => return Ok(Vec::new()),
+        Answer::Always => return Ok(Reviewed::unavailable()),
     };
     super::record(&mut tx, id, call_id, &reply).await?;
     let completed = sqlx::query(
@@ -384,12 +386,12 @@ async fn try_review(
     .await
     .map_err(db)?;
     if completed.rows_affected() != 1 {
-        return Ok(Vec::new());
+        return Ok(Reviewed::changed());
     }
     let events = project::reviewed(answer, reply);
     runs::save_review(&mut tx, id, after, &events).await?;
     runs::commit(tx).await?;
-    Ok(events)
+    Ok(Reviewed::Saved(events))
 }
 
 pub(crate) async fn review(
@@ -397,7 +399,7 @@ pub(crate) async fn review(
     runner: &Runner,
     after: i64,
     call: Call,
-) -> Result<Vec<Event>> {
+) -> Result<Reviewed> {
     match try_review(server, runner, after, call).await {
         // A lost commit reply needs an exact retry, not a second proposal.
         Err(error)
@@ -408,7 +410,9 @@ pub(crate) async fn review(
         {
             Err(error)
         }
-        Err(_) => Ok(Vec::new()),
+        Err(_) => Ok(Reviewed::ask(
+            "The reviewer couldn’t verify the current project, run and request together.",
+        )),
         result => result,
     }
 }

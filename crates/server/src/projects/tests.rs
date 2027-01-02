@@ -18,7 +18,7 @@ use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::Provider;
 use runner_core::event::{Answer, Answerer, Event, Outcome, ToolStatus};
-use runner_core::project::{self, Action, Organize, Start, Workspace};
+use runner_core::project::{self, Action, Organize, Reviewed, Start, Workspace};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -142,6 +142,7 @@ async fn allowed(server: &PgServer, runner: &Runner, after: i64, call: &Call) ->
         tool: tool(&call.action).into(),
         scope: question.scope,
         reason: question.reason,
+        reviewer: Some("You asked to confirm this project action.".into()),
         secrets: vec![],
     };
     let asked = server.save(runner, append(after, asked)).await?;
@@ -177,8 +178,11 @@ async fn end(server: &PgServer, pod: &Runner, after: i64, outcome: Outcome) -> a
 }
 
 async fn deferred(server: &PgServer, runner: &Runner, after: i64, call: &Call) -> api::Result<()> {
-    let events = server.review_project(runner, after, call.clone()).await?;
-    assert!(events.is_empty(), "unexpected review: {events:?}");
+    let review = server.review_project(runner, after, call.clone()).await?;
+    assert!(
+        matches!(review, Reviewed::Ask { ref reason } if !reason.is_empty()),
+        "unexpected review: {review:?}"
+    );
     Ok(())
 }
 
@@ -189,7 +193,10 @@ async fn reviewed(
     call: &Call,
     expected: Answer,
 ) -> Result<()> {
-    let events = server.review_project(runner, after, call.clone()).await?;
+    let review = server.review_project(runner, after, call.clone()).await?;
+    let Reviewed::Saved(events) = &review else {
+        panic!("{review:?}")
+    };
     let [
         Event::Answered {
             by: Answerer::Reviewer,
@@ -220,9 +227,9 @@ async fn reviewed(
     // A lost reply may be fetched, never used as a new permission.
     assert_eq!(
         server.review_project(runner, after, call.clone()).await?,
-        events
+        review
     );
-    assert_eq!(server.load(runner).await?.events[after as usize..], events);
+    assert_eq!(&server.load(runner).await?.events[after as usize..], events);
     assert_eq!(
         server
             .project_action(runner, call.clone())
@@ -405,7 +412,10 @@ async fn an_ask_failure_or_denial_spends_the_request_and_a_pod_cannot_answer() -
         reason: None,
     };
     assert!(server.save(&runner, append(after, forged)).await.is_err());
-    deferred(&server, &runner, after, &first).await?;
+    assert_eq!(
+        server.review_project(&runner, after, first.clone()).await?,
+        Reviewed::ask("reviewed task")
+    );
     deferred(&server, &runner, after, &first).await?;
     let retry = start("changed-id");
     let after = propose(&server, &runner, &retry).await?;
@@ -560,6 +570,7 @@ async fn an_in_flight_review_cannot_answer_a_worker_or_ignore_a_new_instruction(
             tool: "shell".into(),
             scope: "git push".into(),
             reason: "Publish?".into(),
+            reviewer: None,
             secrets: vec![],
         };
         server.save(&pod, append(read.last, question)).await?;

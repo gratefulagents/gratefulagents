@@ -1027,6 +1027,7 @@ mod tests {
             tool: "shell".into(),
             scope: "ls".into(),
             reason: String::new(),
+            reviewer: None,
             secrets: Vec::new(),
         }
     }

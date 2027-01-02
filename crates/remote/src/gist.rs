@@ -211,6 +211,7 @@ mod tests {
             tool: "shell".into(),
             scope: String::new(),
             reason: String::new(),
+            reviewer: None,
             secrets: Vec::new(),
         }
     }

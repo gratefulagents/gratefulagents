@@ -32,6 +32,7 @@ pub struct Question {
     /// Exactly what would be allowed.
     pub scope: SharedString,
     pub reason: SharedString,
+    pub reviewer: Option<SharedString>,
     /// Values to type in with the answer, and their fields once shown.
     pub secrets: Vec<String>,
     pub fields: Option<Fields>,
@@ -41,6 +42,10 @@ pub struct Question {
 }
 
 impl Question {
+    pub fn why(&self, call: &Call) -> Reason<'_> {
+        Reason::of(call, &self.reason, self.reviewer.as_deref())
+    }
+
     /// The room left for what a question is about in a conversation that is
     /// `high`.
     pub fn room(high: Pixels) -> Pixels {
@@ -126,6 +131,15 @@ fn says(icon: Icon, who: &'static str, text: &str, cx: &App) -> Div {
         .child(theme::note(cx).line_height(px(20.)).child(who))
         .child(said(format!("“{}”", quoted(text))).text_color(theme.sidebar_foreground));
     marked(icon, theme.muted_foreground, words)
+}
+
+fn why_asked(text: &str, cx: &App) -> Div {
+    says(
+        Icon::new(Extra::ShieldCheck),
+        "Why you’re being asked",
+        text,
+        cx,
+    )
 }
 
 /// What the boxes under it hold.
@@ -238,7 +252,7 @@ pub fn question(
         agent,
         reviewer,
         warning: warned,
-    } = Reason::of(call, &question.reason);
+    } = question.why(call);
     // Command rules stay with the folder or repository, not the whole project.
     let rules = rules::always(call).filter(|_| !plain);
     let proposal = words::proposal(&call.name, title.map(|title| &**title));
@@ -350,10 +364,7 @@ pub fn question(
     };
     card(sign(icon, cx), asks.to_owned(), cx)
         .child(about)
-        .children(reviewer.map(|text| {
-            let icon = Icon::new(Extra::ShieldCheck);
-            says(icon, "The reviewer says", text, cx)
-        }))
+        .children(reviewer.map(|text| why_asked(text, cx)))
         .children(agent.map(|text| says(Icon::new(Extra::Bot), "The agent says", text, cx)))
         .when(!warned.is_empty(), |this| {
             this.child(warning(warned.to_owned(), cx))
@@ -459,6 +470,7 @@ pub fn window(
                 }, cx))
         })
         .when(!share, |card| card.child(question.exactly(call, px(0.))))
+        .children(question.reviewer.as_deref().map(|text| why_asked(text, cx)))
         .child(answers(buttons, aside, cx))
         .into_any_element()
 }

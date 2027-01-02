@@ -1791,6 +1791,7 @@ mod tests {
             tool: runner_core::setup::CHANGE.into(),
             scope: "Keep it short.".into(),
             reason: "Add this?".into(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         let save = |after, change| Save { after, change };

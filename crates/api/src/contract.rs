@@ -2473,6 +2473,7 @@ pub async fn a_run_changes_the_setup_only_as_the_user_allowed(subject: &impl Sub
         tool: CHANGE.into(),
         scope: "Indent with tabs.".into(),
         reason: "Add this?".into(),
+        reviewer: None,
         secrets: Vec::new(),
     };
     save(
@@ -2541,6 +2542,7 @@ pub async fn a_run_schedules_only_the_approved_cloud_automation_once(subject: &i
         tool: call.name.clone(),
         scope,
         reason,
+        reviewer: None,
         secrets: Vec::new(),
     };
     let made = Event::Assistant {
@@ -3269,6 +3271,7 @@ fn asked(call_id: &str) -> Event {
         tool: "shell".into(),
         scope: "git push".into(),
         reason: "May I push?".into(),
+        reviewer: None,
         secrets: Vec::new(),
     }
 }

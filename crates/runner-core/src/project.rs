@@ -3,7 +3,9 @@
 
 mod permission;
 
-pub use permission::{Candidate, MAX_REVIEWED, Scope, original_task, proposal, review, reviewed};
+pub use permission::{
+    Candidate, MAX_REVIEWED, Reviewed, Scope, original_task, proposal, review, reviewed,
+};
 
 use std::collections::BTreeMap;
 
@@ -990,6 +992,7 @@ pub fn approved(
                 scope,
                 reason,
                 secrets,
+                ..
             } => {
                 if asked || allowed {
                     return false;
@@ -1133,6 +1136,7 @@ mod tests {
                 call_id: call.id.clone(),
                 tool: call.name.clone(),
                 reason: question.reason,
+                reviewer: None,
                 scope: question.scope,
                 secrets: vec![],
             },

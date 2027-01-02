@@ -25,7 +25,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Provider, Store, Tokens, computer, mcp, page, plan, project, prompts, review, words};
+use crate::{Provider, Store, Tokens, computer, page, plan, project, prompts, review};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -47,6 +47,8 @@ pub struct Agent<S, T> {
 
 /// Whether a call that needs permission may run.
 enum Allowed {
+    /// The trusted store already saved the decision and the result together.
+    Performed,
     Yes(Reach),
     No(ToolStatus, String),
     /// The user is asked. True if they answered or wrote since, false if the
@@ -611,34 +613,6 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     }
                 }),
             };
-            // No transferable approval. Only the service with the user's
-            // records can both review this proposal and make the change.
-            if question
-                .as_ref()
-                .is_some_and(|q| q.decider == Decider::Project)
-                && !halt.now.is_cancelled()
-                && let Some(setup) = &self.tools.setup
-            {
-                let action = project::Action::for_run(&call, setup.as_ref())?;
-                let saving = run.saving.lock().await;
-                if run.read(|events| project::proposal(events, &call.id, &action).is_some()) {
-                    match setup.review_project(&call.id, &action).await {
-                        Ok(saved) if saved.is_empty() => {}
-                        Ok(saved) => {
-                            run.push(saved);
-                            continue;
-                        }
-                        // It was allowed but couldn't be done, such as with
-                        // no room for another worker.
-                        Err(error) => {
-                            drop(saving);
-                            let result = (ToolStatus::Error, format!("{error:#}"), vec![]);
-                            self.save_result(run, call.id, result).await?;
-                            continue;
-                        }
-                    }
-                }
-            }
             let proposal = mac
                 .as_ref()
                 .and_then(|(action, window)| action.review_call(&call, window.as_deref()));
@@ -679,6 +653,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     )
                     .await?
                 {
+                    Allowed::Performed => continue,
                     Allowed::Yes(reach) => perform(reach).await,
                     Allowed::No(status, why) => (status, why, Vec::new()),
                     Allowed::Waiting(answered) => return Ok(answered),
@@ -997,7 +972,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         &self,
         run: &Shared,
         call: &Call,
-        mut question: Question,
+        question: Question,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
         reviewer: &RunModel<T>,
@@ -1032,10 +1007,34 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         };
         let mut permission_now = run.read(permission);
         let mut unreachable = false;
+        let mut escalation = None;
+        if permission_now == Permission::Unasked && question.decider == Decider::Project {
+            // No transferable approval. Only the store with the user's records
+            // can both review this proposal and make the change.
+            let setup = self.tools.setup.as_ref().expect("a project has a setup");
+            let action = project::Action::for_run(call, setup.as_ref())?;
+            let _saving = run.saving.lock().await;
+            if halt.now.is_cancelled() {
+                return Ok(Allowed::No(
+                    ToolStatus::Interrupted,
+                    halt.not_started(false).into(),
+                ));
+            }
+            match run.read(|events| project::proposal(events, &call.id, &action)) {
+                Err(why) => escalation = Some(why.into()),
+                Ok(_) => match setup.review_project(&call.id, &action).await {
+                    Ok(project::Reviewed::Saved(saved)) => {
+                        run.push(saved);
+                        return Ok(Allowed::Performed);
+                    }
+                    Ok(project::Reviewed::Ask { reason }) => escalation = Some(reason),
+                    // It was allowed but couldn't be done, e.g. no room for another worker.
+                    Err(error) => return Ok(Allowed::No(ToolStatus::Error, format!("{error:#}"))),
+                },
+            }
+        }
         if permission_now == Permission::Unasked
             && matches!(question.decider, Decider::Reviewer | Decider::WithinLimits)
-            // All the agents of a run count together.
-            && !review::refused_too_often(&of_run())
         {
             let workspace = &self.tools.workspace;
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
@@ -1058,6 +1057,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 };
                 // They may have said more by now.
                 let said = of_run();
+                if let Some(why) = review::refusal_limit(&said) {
+                    break Ok(Review::Ask(why));
+                }
                 let review = review::review(
                     reviewer,
                     &said,
@@ -1087,13 +1089,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     self.save(run, vec![answered], &[]).await?;
                     permission_now = run.read(permission);
                 }
-                // The user decides instead.
-                Ok(Review::Ask(description)) => {
-                    if mcp::is_tool(&call.name) && !description.is_empty() {
-                        words::describe_call(&mut question.reason, &description);
-                    }
+                Ok(Review::Ask(why)) => escalation = Some(why),
+                Err(why) => {
+                    unreachable = true;
+                    escalation = Some(why.into());
                 }
-                Err(_) => unreachable = true,
             }
         }
         Ok(match permission_now {
@@ -1107,6 +1107,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             }
             Permission::Granted => Allowed::Yes(Reach::Full),
             Permission::Refused(why) => Allowed::No(ToolStatus::Error, why),
+            Permission::Unasked if halt.now.is_cancelled() => Allowed::No(
+                ToolStatus::Interrupted,
+                halt.not_started(helps.is_some()).into(),
+            ),
             Permission::Waiting | Permission::Unasked if helps.is_some() && unreachable => {
                 Allowed::No(
                     ToolStatus::Error,
@@ -1130,6 +1134,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     tool,
                     scope: question.scope,
                     reason: question.reason,
+                    reviewer: escalation.map(|why| self.tools.hide(why)),
                     secrets: question.secrets,
                 });
                 // The subagents go on meanwhile, and the run is idle only
@@ -1638,6 +1643,7 @@ mod tests {
             tool: "change_setup".into(),
             scope: "x".into(),
             reason: String::new(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         let answered = |by| Event::Answered {

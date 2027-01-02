@@ -857,7 +857,8 @@ impl Conversation {
             code: kind.is_code(),
             note,
             refused: did.said.clone().filter(|_| did.refused),
-            opens: !did.has_page && (did.line.detail.is_some() || did.has_output),
+            opens: !did.has_page
+                && (did.line.detail.is_some() || did.has_output || did.said.is_some()),
             shows: did.has_page,
             images: did.images.clone(),
         }
@@ -1006,11 +1007,12 @@ impl Conversation {
                 tool,
                 scope,
                 reason,
+                reviewer,
                 secrets,
             } => {
                 if let Some(did) = self.did(&call_id) {
                     did.asked_at = at;
-                    let apart = Reason::of(&did.call, &reason);
+                    let apart = Reason::of(&did.call, &reason, reviewer.as_deref());
                     let proposal = words::proposal(&tool, None);
                     let (about, yes) = proposal.unzip();
                     did.question = Some(Question {
@@ -1036,9 +1038,10 @@ impl Conversation {
                 reason,
             } => {
                 if let Some(did) = self.did(&call_id) {
+                    let why = did.question.as_ref().and_then(|q| q.reviewer.as_deref());
+                    did.said = Some(words::answered(by, answer, reason.as_deref().or(why)));
                     did.answered(at);
                     did.refused = answer == Answer::No;
-                    did.said = Some(words::answered(by, answer, reason.as_deref()));
                 }
             }
             Event::Finished { outcome } => {
@@ -1290,15 +1293,25 @@ pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
                 ..Opened::default()
             };
             // Up to where a later call may have the same id.
+            let mut why = None;
             for event in after {
                 match event {
+                    Event::Asked {
+                        call_id,
+                        reason,
+                        reviewer,
+                        ..
+                    } if *call_id == call.id => {
+                        why = Reason::of(call, reason, reviewer.as_deref()).reviewer;
+                    }
                     Event::Answered {
                         call_id,
                         answer,
                         by,
                         reason,
                     } if *call_id == call.id => {
-                        opened.said = Some(words::answered(*by, *answer, reason.as_deref()));
+                        opened.said =
+                            Some(words::answered(*by, *answer, reason.as_deref().or(why)));
                     }
                     Event::ToolResult {
                         call_id,
@@ -1407,6 +1420,7 @@ mod tests {
             tool: tool.into(),
             scope: scope.into(),
             reason: reason.into(),
+            reviewer: None,
             secrets: Vec::new(),
         }
     }
@@ -1892,11 +1906,16 @@ mod tests {
             reply("", vec![deploy]),
             asked("a", "shell", "make deploy", &reason),
         ];
+        let why = "This deploys to production, but you asked for a build.";
+        let Event::Asked { reviewer, .. } = &mut events[1] else {
+            unreachable!()
+        };
+        *reviewer = Some(why.into());
         let question = Question {
             event: 2,
             asks: words::COMMAND.into(),
             agent: Some(said.into()),
-            reviewer: None,
+            reviewer: Some(why.into()),
             warning: Some(warning.into()),
             here: true,
             about: None,
@@ -1911,6 +1930,10 @@ mod tests {
         let mut allowed = events.clone();
         allowed.push(answered("a", Answer::Once, Answerer::User, None));
         assert_eq!(told(&shown(&allowed)), ["Running make deploy"]);
+        assert_eq!(
+            opened(&allowed, "1.0").unwrap().said,
+            Some(format!("You allowed this. Why you were asked: {why}"))
+        );
         events.push(answered("a", Answer::No, Answerer::User, None));
         for result in [None, Some(result("a", ToolStatus::Error, "Not allowed."))] {
             events.extend(result);
@@ -1919,7 +1942,10 @@ mod tests {
             let Row::Call(call) = &rows[0] else {
                 panic!("{rows:?}");
             };
-            assert_eq!(call.refused.as_deref(), Some("You did not allow this"));
+            assert_eq!(
+                call.refused,
+                Some(format!("You did not allow this. Why you were asked: {why}"))
+            );
         }
     }
 

@@ -1174,6 +1174,7 @@ mod tests {
             tool: "shell".into(),
             scope: "git push".into(),
             reason: "May I push?".into(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         save(

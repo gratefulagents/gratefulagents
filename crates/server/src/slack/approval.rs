@@ -159,6 +159,7 @@ impl Card {
             tool,
             scope,
             reason,
+            reviewer,
             secrets,
         } = event
         else {
@@ -201,6 +202,7 @@ impl Card {
             "Task: {title}\n{repo} · Run {}\nRequested by {} from {origin}",
             run.id, link.requester
         ))];
+        let reason = runner_core::words::question(reason, reviewer.as_deref());
         let allow = secrets.is_empty()
             && safe(&tool, 256)
             && !tool.contains('\n')
@@ -275,6 +277,7 @@ mod tests {
             tool: "shell".into(),
             scope: scope.into(),
             reason: "Check the build.".into(),
+            reviewer: Some("You asked to confirm each build.".into()),
             secrets,
         }
     }
@@ -307,6 +310,11 @@ mod tests {
         let scope = "printf '``` <@U1> & %s' foo\nmake check";
         let prompt = card("D1", ask(scope, vec![]));
         assert_eq!(prompt.thread, "10.123");
+        assert!(
+            prompt.blocks[1]
+                .to_string()
+                .contains("Why you’re being asked: You asked to confirm each build.")
+        );
         assert_eq!(
             prompt.blocks[2]["elements"][1]["elements"][0]["text"],
             scope
@@ -438,6 +446,7 @@ mod tests {
                 tool: STOP.into(),
                 scope: format!("Run {about}"),
                 reason: "Stop this run?".into(),
+                reviewer: None,
                 secrets: vec![],
             };
             save(after, append(vec![stop])).await?;

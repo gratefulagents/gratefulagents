@@ -18,7 +18,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::{self, About, Look};
 use runner_core::picture::Picture;
-use runner_core::project::{Listing, Organize, Project};
+use runner_core::project::{Listing, Organize, Project, Reviewed};
 use runner_core::{Provider, RejectedToken};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -313,8 +313,8 @@ pub trait Server: Send + Sync + 'static {
         runner: &Runner,
         _after: i64,
         _call: project::Call,
-    ) -> impl Future<Output = Result<Vec<Event>>> + Send {
-        async { self.leads(runner).await.map(|_| Vec::new()) }
+    ) -> impl Future<Output = Result<Reviewed>> + Send {
+        async { self.leads(runner).await.map(|_| Reviewed::unavailable()) }
     }
     /// Apply `save`, already checked, by the rule in the crate's comment.
     fn save(&self, runner: &Runner, save: Save) -> impl Future<Output = Result<Saved>> + Send;
@@ -951,12 +951,17 @@ async fn project_action<S: Server>(
 async fn review_project<S: Server>(
     State(server): Shared<S>,
     Own(runner): Own,
+    uri: axum::http::Uri,
     Json(project::Review { after, call }): Json<project::Review>,
 ) -> Result<Response> {
-    Ok(ok(&server
+    let reviewed = server
         .review_project(&runner, after, call)
         .await
-        .map_err(deleted)?))
+        .map_err(deleted)?;
+    if uri.query() != Some(routes::REVIEW_REASON) && matches!(reviewed, Reviewed::Ask { .. }) {
+        return Ok(ok(&Vec::<Event>::new()));
+    }
+    Ok(ok(&reviewed))
 }
 
 async fn save<S: Server>(

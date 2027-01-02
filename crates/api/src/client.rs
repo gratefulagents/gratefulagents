@@ -12,7 +12,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::Look;
 use runner_core::picture::Picture;
-use runner_core::project::{Action, Listing, Notes, Organize, Project};
+use runner_core::project::{Action, Listing, Notes, Organize, Project, Reviewed};
 use runner_core::subagents::Stops;
 use runner_core::{Provider, RejectedToken, Store, Tokens};
 use serde::Serialize;
@@ -890,19 +890,20 @@ impl RunnerClient {
             .await
     }
 
-    /// A non-empty answer is already in the run's history on the server.
+    /// A completed review is already in the run's history on the server.
     /// Keep the old cursor on an uncertain reply: never save a second action.
-    pub async fn review_project(&self, call_id: &str, action: &Action) -> Result<Vec<Event>> {
+    pub async fn review_project(&self, call_id: &str, action: &Action) -> Result<Reviewed> {
         let Some((after, _)) = *lock(&self.last) else {
-            return Ok(Vec::new());
+            return Ok(Reviewed::unavailable());
         };
-        let url = self.http.url(routes::PROJECT_REVIEW, Some(&self.run));
+        let mut url = self.http.url(routes::PROJECT_REVIEW, Some(&self.run));
+        url.set_query(Some(routes::REVIEW_REASON));
         let call = project::Call {
             call_id: call_id.into(),
             action: action.clone(),
         };
         let review = project::Review { after, call };
-        let result: Result<Vec<Event>> = self
+        let result: Result<Reviewed> = self
             .http
             .call(
                 Method::POST,
@@ -912,16 +913,17 @@ impl RunnerClient {
                 Duration::from_secs(105),
             )
             .await;
-        let saved = match result {
+        let reviewed = match result {
             // A server from before trusted reviews still checks human approvals.
-            Err(error) if error.code == Code::NotFound => return Ok(Vec::new()),
+            Err(error) if error.code == Code::NotFound => return Ok(Reviewed::unavailable()),
+            Ok(Reviewed::Saved(events)) if events.is_empty() => return Ok(Reviewed::unavailable()),
             other => other?,
         };
-        if !saved.is_empty() {
+        if let Reviewed::Saved(saved) = &reviewed {
             let last = after + saved.len() as i64;
             *lock(&self.last) = Some((last, last));
         }
-        Ok(saved)
+        Ok(reviewed)
     }
 
     /// A ChatGPT access token, while this runner is in charge of its run.

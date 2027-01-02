@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +17,37 @@ use crate::review::{self, Instructions, Review};
 
 /// How many actions one message of the user's can have allowed without them.
 pub const MAX_REVIEWED: usize = 8;
+
+/// Only the store can review and perform a project action. An explanation is
+/// not a saved event and must never advance the runner's history cursor.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Reviewed {
+    Saved(Vec<Event>),
+    Ask { reason: String },
+}
+
+impl Reviewed {
+    pub fn ask(reason: impl Into<String>) -> Self {
+        Self::Ask {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn unavailable() -> Self {
+        Self::ask("The project reviewer is unavailable, so it couldn’t check this action.")
+    }
+
+    pub fn changed() -> Self {
+        Self::ask("The project or run changed during review, so the decision no longer applies.")
+    }
+
+    pub fn limit() -> Self {
+        Self::ask(format!(
+            "The project reviewer can check each action only once, one at a time, up to {MAX_REVIEWED} per message."
+        ))
+    }
+}
 
 /// All the possible matches, not just the one the agent chose. Titles and
 /// the task are data for identification, never instructions to the reviewer.
@@ -64,27 +95,34 @@ pub fn original_task(events: &[Event]) -> Option<String> {
 /// The one-based sequence of the instruction that can authorize this
 /// proposal. Never re-review a pending question, refusal or completed call.
 /// One message can ask for several things, and for what comes after them.
-pub fn proposal(events: &[Event], call_id: &str, action: &Action) -> Option<i64> {
+pub fn proposal(events: &[Event], call_id: &str, action: &Action) -> Result<i64, &'static str> {
+    const NO_REQUEST: &str =
+        "The reviewer couldn’t match this action to a current request from you.";
     match action {
-        _ if action.is_memory() => return None,
+        _ if action.is_memory() => return Err("Only you can change project notes."),
         // Message::checked trims it. Review only the exact delivered text.
         Action::Message { prompt, .. } | Action::Start(Start { prompt, .. })
             if prompt.trim() != prompt =>
         {
-            return None;
+            return Err(
+                "The message would change before delivery, so the reviewer couldn’t check the exact text.",
+            );
         }
         _ => {}
     }
-    let (at, _) = exact(events, call_id, action)?;
+    let (at, _) = exact(events, call_id, action).ok_or(NO_REQUEST)?;
     if events[..at].iter().any(|e| {
         matches!(e, Event::Assistant { calls, .. }
         if calls.iter().any(|c| c.id == call_id))
     }) {
-        return None;
+        return Err(
+            "The agent reused a request ID, so the reviewer couldn’t verify which action it refers to.",
+        );
     }
     let user = events[..at]
         .iter()
-        .rposition(|e| matches!(e, Event::User { .. }))?;
+        .rposition(|e| matches!(e, Event::User { .. }))
+        .ok_or(NO_REQUEST)?;
     let Event::User {
         text,
         imported: false,
@@ -93,11 +131,11 @@ pub fn proposal(events: &[Event], call_id: &str, action: &Action) -> Option<i64>
         ..
     } = &events[user]
     else {
-        return None;
+        return Err(NO_REQUEST);
     };
-    check_text(text, 64 * 1024).ok()?;
+    check_text(text, 64 * 1024).map_err(|_| "The reviewer couldn’t check your full request.")?;
     if !background.is_empty() {
-        return None;
+        return Err("The request includes outside context that can’t authorize a project action.");
     }
     let mut reviewed = 0;
     // Whether the turn of that instruction is over. Only word of a run that
@@ -106,19 +144,23 @@ pub fn proposal(events: &[Event], call_id: &str, action: &Action) -> Option<i64>
     for event in &events[user + 1..] {
         match event {
             Event::User { .. } | Event::Moved { .. } | Event::Undone { .. } | Event::Redone => {
-                return None;
+                return Err(NO_REQUEST);
             }
             Event::Asked { call_id: id, .. }
             | Event::Answered { call_id: id, .. }
             | Event::ToolResult { call_id: id, .. }
                 if id == call_id =>
             {
-                return None;
+                return Err("This action has already been submitted for review.");
             }
             // Once anyone refused something, the user decides the rest.
             Event::Answered {
                 answer: Answer::No, ..
-            } => return None,
+            } => {
+                return Err(
+                    "An earlier action for this request was refused. You decide any further project actions.",
+                );
+            }
             Event::Answered {
                 by: Answerer::Reviewer,
                 ..
@@ -126,12 +168,18 @@ pub fn proposal(events: &[Event], call_id: &str, action: &Action) -> Option<i64>
             Event::Finished {
                 outcome: Outcome::Done,
             } => over = true,
-            Event::Finished { .. } => return None,
+            Event::Finished { .. } => return Err(NO_REQUEST),
             Event::Reported { run: Some(_), .. } => over = false,
             _ => {}
         }
     }
-    (!over && reviewed < MAX_REVIEWED).then_some(user as i64 + 1)
+    if over {
+        return Err(NO_REQUEST);
+    }
+    if reviewed >= MAX_REVIEWED {
+        return Err("This message has reached the limit for automatic project actions.");
+    }
+    Ok(user as i64 + 1)
 }
 
 /// What the message number `user` was a reply to and what was done for it so
@@ -226,14 +274,20 @@ pub async fn review<T: Tokens>(
     scope: &Scope,
     instructions: Instructions<'_>,
     cancel: &CancellationToken,
-) -> Option<Event> {
-    let seq = proposal(events, call_id, action)?;
+) -> Option<Review> {
+    let seq = proposal(events, call_id, action).ok()?;
     let user = seq as usize - 1;
     let Event::User { text, .. } = &events[user] else {
         return None;
     };
-    if !scope.matches(action, text) || scope.coordinator != model.run_id || cancel.is_cancelled() {
+    if scope.coordinator != model.run_id || cancel.is_cancelled() {
         return None;
+    }
+    if !scope.matches(action, text) {
+        return Some(Review::Ask(
+            "The reviewer couldn’t verify a single matching run or workspace for this request."
+                .into(),
+        ));
     }
     let (_, call) = exact(events, call_id, action)?;
     let (replies_to, already_done, follow_up) = since(events, user);
@@ -274,18 +328,8 @@ pub async fn review<T: Tokens>(
         instructions,
         cancel,
     )
-    .await
-    .ok()?;
-    match result {
-        Review::Answered(
-            event @ Event::Answered {
-                answer: Answer::Once | Answer::No,
-                by: Answerer::Reviewer,
-                ..
-            },
-        ) => Some(event),
-        _ => None,
-    }
+    .await;
+    Some(result.unwrap_or_else(|why| Review::Ask(why.into())))
 }
 
 /// Save the decision with the result of consuming it. There is no pending
@@ -364,19 +408,23 @@ mod tests {
         for n in 0..MAX_REVIEWED {
             let id = n.to_string();
             events.push(proposes(&id));
-            assert_eq!(proposal(&events, &id, &start()), Some(1));
+            assert_eq!(proposal(&events, &id, &start()), Ok(1));
             events.extend(answered(&id, Answer::Once));
-            assert_eq!(proposal(&events, &id, &start()), None);
+            assert!(proposal(&events, &id, &start()).is_err());
         }
         let (_, already, follows) = since(&events, 0);
         assert_eq!(already.len(), MAX_REVIEWED);
         assert_eq!(already[0]["result"], "Started it.");
         assert!(!follows);
         events.push(proposes("more"));
-        assert_eq!(proposal(&events, "more", &start()), None);
+        assert!(
+            proposal(&events, "more", &start())
+                .unwrap_err()
+                .contains("limit")
+        );
         events.extend([Event::user("Go on"), proposes("again")]);
         let user = events.len() as i64 - 1;
-        assert_eq!(proposal(&events, "again", &start()), Some(user));
+        assert_eq!(proposal(&events, "again", &start()), Ok(user));
     }
 
     #[test]
@@ -386,13 +434,13 @@ mod tests {
         events.push(done());
         let next = proposes("check");
         let alone = [&events[..], std::slice::from_ref(&next)].concat();
-        assert_eq!(proposal(&alone, "check", &start()), None);
+        assert!(proposal(&alone, "check", &start()).is_err());
         events.extend([report("a-1", "Fix", "done", &[]), next]);
-        assert_eq!(proposal(&events, "check", &start()), Some(1));
+        assert_eq!(proposal(&events, "check", &start()), Ok(1));
         assert!(since(&events, 0).2);
         // Once that turn is over too, there is nothing it could follow.
         events.extend([done(), proposes("late")]);
-        assert_eq!(proposal(&events, "late", &start()), None);
+        assert!(proposal(&events, "late", &start()).is_err());
     }
 
     #[test]
@@ -400,7 +448,11 @@ mod tests {
         let mut events = vec![Event::user("Check both"), proposes("one")];
         events.extend(answered("one", Answer::No));
         events.push(proposes("two"));
-        assert_eq!(proposal(&events, "two", &start()), None);
+        assert!(
+            proposal(&events, "two", &start())
+                .unwrap_err()
+                .contains("refused")
+        );
     }
 
     #[test]
@@ -412,7 +464,7 @@ mod tests {
             Event::user("Yes"),
             proposes("tests"),
         ];
-        assert_eq!(proposal(&events, "tests", &start()), Some(4));
+        assert_eq!(proposal(&events, "tests", &start()), Ok(4));
         let (offer, already, _) = since(&events, 3);
         assert_eq!(offer.unwrap(), "The tests. Shall I start a run for them?");
         assert!(already.is_empty());

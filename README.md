@@ -144,6 +144,29 @@ the run send conversation history to the selected model.
 
 ## Decide when tools should ask you
 
+The reviewer decides for you whenever it can. It checks commands and edits
+outside the sandbox, input to those commands, server tools, web lookups and
+computer use. It also checks requests to start, message or stop another run.
+In the cloud, GitHub writes go through a separate check. If a write needs
+your decision, it stops and the agent gets the reason to ask you before retrying.
+
+You’ll see **Why you’re being asked** separately from the agent’s explanation.
+The reason stays with your answer in the run. You can be asked because:
+
+- An instruction requires confirmation, the target or recipient is unclear,
+  or a consequential step goes beyond what you authorized. Some computer
+  actions, such as sending a message or deleting a file, need confirmation
+  even when requested.
+- The reviewer couldn’t check the full request, timed out, was unavailable
+  or didn’t return a usable decision and explanation.
+- The reviewer refused 3 actions in a row or 20 since you last wrote or
+  answered. The GitHub check has its own limit of 3 in a row. Project actions
+  also need a current, unambiguous request: no retries, no earlier refusal
+  for that request and at most 8 automatic reviews per message.
+
+Some choices go straight to you, not to the reviewer. These include changing
+your setup or project notes, picking a window and confirming private typing.
+
 In **Settings → Reviewer**, write instructions for all runs and click **Save**.
 They apply on this Mac and sync to your connected server. For one folder, put
 instructions in `.grateful/reviewer.md` at its root instead. For example:

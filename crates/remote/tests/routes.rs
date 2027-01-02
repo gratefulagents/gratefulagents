@@ -73,6 +73,7 @@ fn asked(id: &str, scope: &str) -> Event {
         tool: "shell".into(),
         scope: scope.into(),
         reason: "Run this command with your full permissions?".into(),
+        reviewer: None,
         secrets: Vec::new(),
     }
 }

@@ -1029,12 +1029,21 @@ fn undecided() -> MockHttpResponse {
 }
 
 /// Follow `run` until it has asked about call `id` and gone idle.
-async fn asked(service: &Service, run: &Run, id: &str) {
-    until(service, run, |update| {
+async fn asked(service: &Service, run: &Run, id: &str) -> String {
+    let updates = until(service, run, |update| {
         matches!(update, Update::Saved { event: Event::Asked { call_id, .. }, .. } if call_id == id)
     })
     .await;
     assert_eq!(status(service, run).await, Status::Asking);
+    let Some(Event::Asked {
+        reviewer: Some(why),
+        ..
+    }) = saved(&updates).last()
+    else {
+        panic!("missing review explanation for {id}")
+    };
+    assert!(!why.trim().is_empty());
+    why.clone()
 }
 
 fn times_run(fixture: &Fixture) -> usize {
@@ -1350,7 +1359,10 @@ async fn folder_instructions_reach_only_the_reviewer_and_a_write_waits_for_the_u
     let first = "Allow safe reads. Ask before touching the log.";
     std::fs::write(&file, first).unwrap();
     let run = fixture.start("Keep a log").await;
-    asked(&fixture.service, &run, "edit").await;
+    assert_eq!(
+        asked(&fixture.service, &run, "edit").await,
+        "Check before writing."
+    );
     assert_eq!(times_run(&fixture), 0);
     let next = "Never write the log twice.";
     std::fs::write(file, next).unwrap();
@@ -1539,7 +1551,10 @@ async fn the_reviewer_can_have_the_user_asked() {
     ])
     .await;
     let run = fixture.start("Log that it ran, but ask me first").await;
-    asked(&fixture.service, &run, "c1").await;
+    assert_eq!(
+        asked(&fixture.service, &run, "c1").await,
+        "The user wants to be asked first."
+    );
     assert_eq!(status(&fixture.service, &run).await, Status::Asking);
     assert_eq!(times_run(&fixture), 0);
 
@@ -1560,6 +1575,10 @@ async fn the_reviewer_can_have_the_user_asked() {
         .map(|(.., by, _)| by)
         .collect();
     assert_eq!(by, [Answerer::User, Answerer::User]);
+    assert!(saved(&updates).iter().any(|event| matches!(event,
+        Event::Asked { call_id, reason, reviewer: Some(why), .. }
+        if call_id == "c1" && reason == "May I?" && why == "The user wants to be asked first."
+    )));
 
     // It is told what the user said to the first one.
     let requests = fixture.http.requests();
@@ -1586,7 +1605,11 @@ async fn after_three_refusals_in_a_row_the_user_decides() {
     ])
     .await;
     let run = fixture.start("go").await;
-    asked(&fixture.service, &run, "c4").await;
+    assert!(
+        asked(&fixture.service, &run, "c4")
+            .await
+            .contains("3 actions in a row")
+    );
     let requests = fixture.http.requests();
     assert_eq!(requests.iter().filter(|r| is_review(r)).count(), 3);
     assert_eq!(times_run(&fixture), 0);
@@ -1616,13 +1639,21 @@ async fn when_the_reviewer_fails_the_user_decides_even_after_a_restart() {
     ])
     .await;
     let run = fixture.start("go").await;
-    asked(&fixture.service, &run, "c1").await;
+    assert!(
+        asked(&fixture.service, &run, "c1")
+            .await
+            .contains("unavailable")
+    );
     assert_eq!(times_run(&fixture), 0);
 
     // An answer that cannot be read is no answer either.
     let allow = fixture.service.answer(&run.id, "c1", Answer::Once);
     allow.await.unwrap();
-    asked(&fixture.service, &run, "c2").await;
+    assert!(
+        asked(&fixture.service, &run, "c2")
+            .await
+            .contains("usable decision")
+    );
     assert_eq!(times_run(&fixture), 1);
 
     restart(&mut fixture).await;
@@ -2023,6 +2054,7 @@ async fn a_question_from_before_an_update_is_still_open() {
                 tool: "shell".into(),
                 scope: "ls".into(),
                 reason: "May I?".into(),
+                reviewer: None,
                 secrets: Vec::new(),
             },
         ];

@@ -179,7 +179,10 @@ async fn a_report_waits_while_the_conversation_asks_the_user() {
     })
     .await;
     let before = events(app, &lead.id).await;
-    assert!(matches!(before.last(), Some(Event::Asked { .. })));
+    assert!(matches!(
+        before.last(),
+        Some(Event::Asked { reviewer: None, .. })
+    ));
     assert_eq!(reports(&before), []);
     app.answer(&lead.id, "save", Answer::Once).await.unwrap();
     listed(app, |run| run.id == lead.id && run.status == Status::Done).await;
@@ -230,7 +233,7 @@ async fn a_run_the_user_stopped_or_took_over_does_not_set_the_conversation_going
 #[tokio::test]
 async fn an_image_goes_along_with_the_task_the_user_allowed() {
     let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
-        (Who::Reviewer, _) => says(r#"{"decision":"ask","reason":"Unclear"}"#),
+        (Who::Reviewer, _) => says(r#"{"decision":"ask","reason":"You didn’t specify which workspace should get the mockup."}"#),
         (_, 0) if leads(ask) => {
             let task = json!({"prompt":"Match the mockup", "title":"Header", "images":true});
             reply(&[call("one", "start_run", task)])
@@ -249,9 +252,16 @@ async fn an_image_goes_along_with_the_task_the_user_allowed() {
     let lead = lead.await.unwrap();
     listed(app, |run| run.id == lead.id && run.status == Status::Asking).await;
     let events = events(app, &lead.id).await;
-    let Some(Event::Asked { scope, .. }) = events.last() else {
+    let Some(Event::Asked {
+        scope, reviewer, ..
+    }) = events.last()
+    else {
         panic!("{events:?}")
     };
+    assert_eq!(
+        reviewer.as_deref(),
+        Some("You didn’t specify which workspace should get the mockup.")
+    );
     assert!(
         scope.contains("With the images you last sent here"),
         "{scope}"

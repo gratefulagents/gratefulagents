@@ -256,6 +256,19 @@ async fn automatic_desktop_respects_guide_only_refusal_and_manual_fallback() {
     assert!(session.unwrap().request().await.unwrap().is_none());
     let first = listed(&app, &run, |r| r.status == Status::Asking).await;
     assert_eq!(first.asks.as_deref(), Some("desktop"));
+    let updates = until(&app, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Asked { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(
+        matches!(saved(&updates).last(), Some(Event::Asked { reviewer: Some(why), .. }) if why == "Which display?")
+    );
     assert_eq!(fixture.model.requests().len(), 7);
     app.answer(&id, "desktop", runner_core::event::Answer::No)
         .await
@@ -636,7 +649,12 @@ async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() 
     let seen = until(&app, &run, asks).await;
     let Some(Update::Saved {
         seq,
-        event: Event::Asked { reason, .. },
+        event:
+            Event::Asked {
+                reason,
+                reviewer: None,
+                ..
+            },
         ..
     }) = seen.last()
     else {

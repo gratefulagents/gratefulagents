@@ -152,6 +152,7 @@ impl Card {
             tool,
             scope,
             reason,
+            reviewer,
             secrets,
         } = event
         else {
@@ -194,6 +195,7 @@ impl Card {
             "Task: {title}\n{repo} · Run {}\nRequested by {} from {origin}",
             run.id, link.requester
         ))];
+        let reason = runner_core::words::question(reason, reviewer.as_deref());
         // Never approve a preview, a secret prompt, or text that Slack
         // might display differently from what the runner would execute.
         let allow = !runner_core::computer::is_tool(&tool)
@@ -281,6 +283,7 @@ mod tests {
             tool: "shell".into(),
             scope: scope.into(),
             reason: "Check the build.".into(),
+            reviewer: Some("You asked to confirm each build.".into()),
             secrets,
         };
         let mut card = Card::new(&run, &link, "D1", 7, ask)?;
@@ -293,6 +296,11 @@ mod tests {
         let scope = "printf '``` <@U1> & %s' foo\nmake check";
         assert!(prompt("another-call", scope, vec![]).is_none());
         let card = prompt("same-call", scope, vec![]).unwrap();
+        assert!(
+            card.blocks[1]
+                .to_string()
+                .contains("Why you’re being asked: You asked to confirm each build.")
+        );
         assert_eq!(card.blocks[2]["elements"][1]["elements"][0]["text"], scope);
         assert_eq!(card.blocks[3]["elements"][0]["value"], "run:7");
         assert!(!json!(card.blocks).to_string().contains("same-call"));

@@ -273,6 +273,7 @@ fn asks_to_deploy(id: &str) -> Vec<Event> {
             tool: "shell".into(),
             scope: command.into(),
             reason: format!("{said} It would reach your files, your network and your sign-ins."),
+            reviewer: Some("You asked for a build, but this also deploys to production.".into()),
             secrets: Vec::new(),
         },
     ]
@@ -286,6 +287,7 @@ fn asks_to_edit(id: &str) -> Vec<Event> {
             tool: "apply_patch".into(),
             scope: ".github/workflows/release.yml".into(),
             reason: "Change files that need your permission?".into(),
+            reviewer: Some("You asked to confirm changes to the release workflow.".into()),
             secrets: Vec::new(),
         },
     ]
