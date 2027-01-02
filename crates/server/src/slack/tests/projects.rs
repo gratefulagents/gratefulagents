@@ -542,16 +542,18 @@ async fn a_projects_slack_stands_back_while_the_deployment_has_the_same_app() ->
         test.probed(client.save_slack(Some(&id), &update)).await?;
         let socket = test.live_for(&client, Some(&id), "A1").await?;
 
-        let mut web = Web::new(update.tokens.app.clone(), update.tokens.bot.clone(), None)?;
-        web.base.clone_from(&test.settings.web.base);
-        let managed = Settings {
-            web,
-            seal: test.settings.seal.clone(),
-            config: update.config.clone(),
-            version: MANAGED,
-            project: None,
+        let managed = |test: &Fixture| -> Result<Settings> {
+            let mut web = Web::new(update.tokens.app.clone(), update.tokens.bot.clone(), None)?;
+            web.base.clone_from(&test.settings.web.base);
+            Ok(Settings {
+                web,
+                seal: test.settings.seal.clone(),
+                config: update.config.clone(),
+                version: MANAGED,
+                project: None,
+            })
         };
-        test.restart(Some(managed)).await?;
+        test.restart(Some(managed(&test)?)).await?;
         closed(socket).await?;
         let client = test.client().await?;
         let mut sockets = Vec::new();
@@ -581,7 +583,18 @@ async fn a_projects_slack_stands_back_while_the_deployment_has_the_same_app() ->
 
         test.restart(None).await?;
         let client = test.client().await?;
-        test.live_for(&client, Some(&id), "A1").await?;
+        let socket = test.live_for(&client, Some(&id), "A1").await?;
+
+        // This time the deployment's app ID is already known. The project must
+        // clear its old heartbeat even though it never opens another socket.
+        test.restart(Some(managed(&test)?)).await?;
+        closed(socket).await?;
+        let client = test.client().await?;
+        let _deployment = test.live(&client).await?;
+        common::eventually("the project is no longer connected", || async {
+            !client.slack(Some(&id)).await.unwrap().connected
+        })
+        .await;
         Ok(())
     })
     .await?
