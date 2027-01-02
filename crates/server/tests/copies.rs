@@ -112,6 +112,7 @@ mod postgres {
             call_id: "stop".into(),
             tool: STOP.into(),
             reason: question.reason,
+            reviewer: None,
             scope: question.scope,
             secrets: vec![],
         };
@@ -1309,6 +1310,7 @@ mod postgres {
             tool: "shell".into(),
             scope: "printf '\0'".into(),
             reason: "May I?".into(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         for (event, seq) in [user("go"), asked].iter().zip(1_i64..) {

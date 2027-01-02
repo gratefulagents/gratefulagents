@@ -940,6 +940,7 @@ mod tests {
             tool: "shell".into(),
             scope: "npm publish".into(),
             reason: "It reaches the network.".into(),
+            reviewer: None,
             secrets: Vec::new(),
         };
         let mut events = talk("Release it", "Publishing now.");

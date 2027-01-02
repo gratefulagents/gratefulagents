@@ -588,6 +588,7 @@ mod tests {
                 tool: setup::CHANGE.into(),
                 scope: "Indent with tabs.".into(),
                 reason: "Add this?".into(),
+                reviewer: None,
                 secrets: Vec::new(),
             },
             Event::Answered {

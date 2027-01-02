@@ -92,13 +92,13 @@ pub trait Setup: Send + Sync {
     }
 
     /// A trusted store may review and perform a coordinator call in one
-    /// operation. Returns its saved answer and result, or nothing to ask.
+    /// operation. Returns its saved answer and result, or why to ask the user.
     async fn review_project(
         &self,
         _call_id: &str,
         _action: &crate::project::Action,
-    ) -> Result<Vec<crate::event::Event>> {
-        Ok(Vec::new())
+    ) -> Result<crate::project::Reviewed> {
+        Ok(crate::project::Reviewed::unavailable())
     }
 
     async fn project_action(

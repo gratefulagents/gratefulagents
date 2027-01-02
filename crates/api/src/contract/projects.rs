@@ -316,6 +316,7 @@ fn proposal_with(id: &str, action: &Action, notes: &Notes, workspaces: &[Workspa
             tool: tool.into(),
             scope: question.scope,
             reason: question.reason,
+            reviewer: None,
             secrets: vec![],
         },
     ]
@@ -430,12 +431,10 @@ pub async fn a_coordinator_directs_only_other_runs_in_its_project(subject: &impl
         error.downcast::<crate::Error>().unwrap().code,
         Code::BadRequest
     );
-    assert!(
-        pod.review_project("forged", &stop(&regular))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(matches!(
+        pod.review_project("forged", &stop(&regular)).await.unwrap(),
+        project::Reviewed::Ask { reason } if !reason.is_empty()
+    ));
     assert_eq!(
         code(pod.project_action("forged", &stop(&regular)).await),
         Code::Forbidden
@@ -1622,6 +1621,7 @@ async fn allow_setup(client: &Client, pod: &RunnerClient, arguments: Value) -> S
         tool: setup::CHANGE.into(),
         scope,
         reason,
+        reviewer: None,
         secrets: vec![],
     };
     pod.take_inputs().await.unwrap();

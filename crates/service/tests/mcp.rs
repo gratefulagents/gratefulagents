@@ -502,13 +502,18 @@ fn undecided() -> MockHttpResponse {
 }
 
 /// Follow `run` until it asks about call `id`, and return what it asks.
-async fn asked(service: &Service, run: &Run, id: &str) -> (String, String) {
+async fn asked(service: &Service, run: &Run, id: &str) -> (String, String, String) {
     let updates = until(service, run, |update| {
         matches!(update, Update::Saved { event: Event::Asked { call_id, .. }, .. } if call_id == id)
     })
     .await;
     match saved(&updates).last() {
-        Some(Event::Asked { scope, reason, .. }) => (scope.clone(), reason.clone()),
+        Some(Event::Asked {
+            scope,
+            reason,
+            reviewer: Some(why),
+            ..
+        }) if !why.is_empty() => (scope.clone(), reason.clone(), why.clone()),
         _ => unreachable!(),
     }
 }
@@ -548,13 +553,10 @@ async fn a_call_asks_then_runs() {
     )
     .await;
     let run = fixture.start("go").await;
-    let (scope, reason) = asked(&fixture.service, &run, "c1").await;
+    let (scope, reason, why) = asked(&fixture.service, &run, "c1").await;
     assert_eq!(scope, "{\n  \"text\": \"hi\"\n}");
-    assert_eq!(
-        reason,
-        "Let the t server run echo with these arguments?\n\
-         The reviewer says: This sends ‘hi’ to the echo server."
-    );
+    assert_eq!(reason, "Let the t server run echo with these arguments?");
+    assert_eq!(why, "This sends ‘hi’ to the echo server.");
     assert!(
         !log(&log_file).contains("echo"),
         "it ran before it was allowed"
@@ -592,12 +594,14 @@ async fn always_covers_one_tool_only() {
     )
     .await;
     let run = fixture.start("go").await;
-    let (_, reason) = asked(&fixture.service, &run, "c1").await;
+    let (_, reason, why) = asked(&fixture.service, &run, "c1").await;
     assert_eq!(reason, "Let the t server run echo with these arguments?");
+    assert!(why.contains("usable decision"));
     fixture.answer(&run, "c1", Answer::Always).await;
     // The same tool with other arguments runs; another tool asks.
-    let (_, reason) = asked(&fixture.service, &run, "c3").await;
+    let (_, reason, why) = asked(&fixture.service, &run, "c3").await;
     assert_eq!(reason, "Let the t server run other with these arguments?");
+    assert!(why.contains("without a reason"));
     fixture.answer(&run, "c3", Answer::Once).await;
     let updates = finished(&fixture.service, &run).await;
     assert!(!asked_about(&updates, "c2"));

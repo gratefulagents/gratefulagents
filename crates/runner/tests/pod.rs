@@ -1134,9 +1134,9 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
     for said in [
         "! [remote rejected] leak -> leak (refused by gratefulagents)",
         "remote: gratefulagents did not let this push through. The reviewer that answers for the user refused it: The user said not to push.",
-        "It could not be checked against what the user said",
-        "Ask the user whether to go ahead",
-        "This is the user's to decide. Ask them whether to go ahead",
+        "The reviewer didn’t return a usable decision.",
+        "Explain this to the user and ask whether to go ahead",
+        "The reviewer needs the user's decision: The user should say so first.",
         "terminal prompts disabled",
         "stand-in: 404",
     ] {

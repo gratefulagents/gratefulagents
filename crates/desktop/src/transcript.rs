@@ -615,6 +615,7 @@ impl Transcript {
                 call_id,
                 scope,
                 reason,
+                reviewer,
                 secrets,
                 ..
             } => {
@@ -623,6 +624,7 @@ impl Transcript {
                         seq,
                         scope: scope.into(),
                         reason: reason.into(),
+                        reviewer: reviewer.map(Into::into),
                         secrets,
                         fields: None,
                         // Known once it is drawn.
@@ -645,8 +647,12 @@ impl Transcript {
             } => {
                 self.leave_question(cx);
                 self.change_tool(&call_id, cx, |tool| {
-                    tool.question = None;
-                    tool.answer = Some((by, answer, reason.map(Into::into)));
+                    let question = tool.question.take();
+                    let reason = reason.map(Into::into).or_else(|| {
+                        let why = question.as_ref()?.why(&tool.call).reviewer?;
+                        Some(SharedString::from(why.to_owned()))
+                    });
+                    tool.answer = Some((by, answer, reason));
                 });
             }
             Event::Finished { outcome } => {

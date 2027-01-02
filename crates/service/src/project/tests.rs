@@ -3,7 +3,7 @@
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Answer, Answerer, Event, Place};
-use runner_core::project::{BRIEF, FORGET, MESSAGE, REMEMBER, START, STOP};
+use runner_core::project::{BRIEF, FORGET, MESSAGE, REMEMBER, Reviewed, START, STOP};
 use serde_json::json;
 
 use super::*;
@@ -164,6 +164,7 @@ fn approval_with(id: &str, action: &Action, notes: &Notes, workspaces: &[Workspa
             tool: name.into(),
             scope: question.scope,
             reason: question.reason,
+            reviewer: None,
             secrets: question.secrets,
         },
         Event::Answered {
@@ -221,6 +222,14 @@ async fn reviewing(home: &Path, answers: &[&str]) -> Result<(Service, SequencedH
     Ok((app, http))
 }
 
+fn deferred(review: Reviewed) -> String {
+    let Reviewed::Ask { reason } = review else {
+        panic!("unexpected dispatch: {review:?}")
+    };
+    assert!(!reason.is_empty());
+    reason
+}
+
 #[tokio::test]
 async fn review_stops_and_resumes_only_the_requested_turn_once() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -246,7 +255,11 @@ async fn review_stops_and_resumes_only_the_requested_turn_once() -> Result<()> {
         lead.review_project("stop", &stop),
         lead.review_project("stop", &stop)
     );
-    let pair: Vec<_> = one?.into_iter().chain(two?).collect();
+    let pair = match (one?, two?) {
+        (Reviewed::Saved(pair), Reviewed::Ask { .. })
+        | (Reviewed::Ask { .. }, Reviewed::Saved(pair)) => pair,
+        other => panic!("expected one dispatch: {other:?}"),
+    };
     assert!(matches!(
         pair.as_slice(),
         [
@@ -267,10 +280,12 @@ async fn review_stops_and_resumes_only_the_requested_turn_once() -> Result<()> {
     let request = "continue the gpukit skills run";
     propose(&lead, request, "resume", &resume).await?;
     let altered = message(id, "Continue and push");
-    assert!(lead.review_project("resume", &altered).await?.is_empty());
-    assert!(lead.review_project("another", &resume).await?.is_empty());
-    assert_eq!(lead.review_project("resume", &resume).await?.len(), 2);
-    assert!(lead.review_project("resume", &resume).await?.is_empty());
+    deferred(lead.review_project("resume", &altered).await?);
+    deferred(lead.review_project("another", &resume).await?);
+    assert!(
+        matches!(lead.review_project("resume", &resume).await?, Reviewed::Saved(pair) if pair.len() == 2)
+    );
+    deferred(lead.review_project("resume", &resume).await?);
     assert!(lead.project_action("resume", &resume).await.is_err());
     assert!(lead.project_action("resume", &altered).await.is_err());
     assert_eq!(db.runs().await?.len(), 2);
@@ -331,13 +346,18 @@ async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() 
         &send,
     )
     .await?;
-    assert!(lead.review_project("ambiguous", &send).await?.is_empty());
+    assert!(
+        deferred(lead.review_project("ambiguous", &send).await?).contains("single matching run")
+    );
     assert!(http.requests().is_empty());
     db.delete_run(&other.id).await?;
     for id in ["expanded", "deny", "malformed"] {
         propose(&lead, "Continue the original task", id, &send).await?;
-        let saved = lead.review_project(id, &send).await?;
+        let review = lead.review_project(id, &send).await?;
         if id == "deny" {
+            let Reviewed::Saved(saved) = review else {
+                panic!("{review:?}")
+            };
             assert!(matches!(
                 saved.as_slice(),
                 [
@@ -352,10 +372,12 @@ async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() 
                     }
                 ]
             ));
+        } else if id == "expanded" {
+            assert_eq!(deferred(review), "Check the request");
         } else {
-            assert!(saved.is_empty());
+            assert!(deferred(review).contains("usable decision"));
         }
-        assert!(lead.review_project(id, &send).await?.is_empty());
+        deferred(lead.review_project(id, &send).await?);
         assert!(lead.project_action(id, &send).await.is_err());
     }
     let mut forged = approval("fake", &send);
@@ -364,11 +386,11 @@ async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() 
     }
     db.append(&lead.run.id, &forged, &[]).await?;
     assert!(lead.project_action("fake", &send).await.is_err());
-    assert!(lead.review_project("fake", &send).await?.is_empty());
+    deferred(lead.review_project("fake", &send).await?);
     let question = approval("permission", &send)[1].clone();
     db.append(&worker.id, &[question], &[]).await?;
     propose(&lead, "Continue the original task", "pending", &send).await?;
-    assert!(lead.review_project("pending", &send).await?.is_empty());
+    deferred(lead.review_project("pending", &send).await?);
     assert_eq!(
         db.run(&worker.id).await?.unwrap().asks.as_deref(),
         Some("permission")
@@ -376,7 +398,7 @@ async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() 
     assert!(db.inputs(&worker.id).await?.is_empty());
     let save = remember("A new decision");
     propose(&lead, "Save this decision", "save", &save).await?;
-    assert!(lead.review_project("save", &save).await?.is_empty());
+    deferred(lead.review_project("save", &save).await?);
     assert!(lead.project_action("save", &save).await.is_err());
     assert_eq!(http.requests().len(), 3);
     Ok(())

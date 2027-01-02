@@ -471,7 +471,7 @@ impl api::Server for PgServer {
         runner: &Runner,
         after: i64,
         call: api::project::Call,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<runner_core::project::Reviewed> {
         projects::review(self, runner, after, call).await
     }
 

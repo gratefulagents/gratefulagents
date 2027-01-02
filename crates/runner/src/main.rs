@@ -515,8 +515,10 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     tool,
                     scope,
                     reason,
+                    reviewer,
                     secrets,
                 } => {
+                    let reason = runner_core::words::question(reason, reviewer.as_deref());
                     writeln!(out, "\n{reason}\n\n{scope}\n")?;
                     let change = tool == runner_core::setup::CHANGE
                         || runner_core::project::is_action(&tool);

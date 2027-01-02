@@ -512,22 +512,20 @@ impl Shared {
                 Ok(Some(reason))
             }
             // Git waits here, so the agent asks in its answer instead.
-            Ok(Review::Ask(_)) => {
+            Ok(Review::Ask(why)) => {
                 memory.refused += usize::from(fresh);
-                Err(
-                    "This is the user's to decide. Ask them whether to go ahead, and do it once \
-                     they say so."
-                        .into(),
-                )
+                Err(format!(
+                    "The reviewer needs the user's decision: {why} Explain this to the user and ask \
+                     whether to go ahead. Do it only once they say so."
+                ))
             }
             Ok(_) => Err(
                 "The reviewer gave no answer. Ask the user whether to go ahead, and \
                 do it once they say so."
                     .into(),
             ),
-            Err(error) => Err(format!(
-                "It could not be checked against what the user said ({error:#}). Ask the user \
-                 whether to go ahead, and do it once they say so."
+            Err(why) => Err(format!(
+                "{why} Explain this to the user and ask whether to go ahead. Do it only once they say so."
             )),
         }
     }

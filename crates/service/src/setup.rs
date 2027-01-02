@@ -11,7 +11,7 @@ use runner_core::connectors;
 use runner_core::event::Place;
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::model::ModelChoice;
-use runner_core::project::{Action, Notes, Project, Workspace};
+use runner_core::project::{Action, Notes, Project, Reviewed, Workspace};
 use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
@@ -285,11 +285,7 @@ impl Setup for RunSetup {
         self.dispatch(call_id, action).await
     }
 
-    async fn review_project(
-        &self,
-        call_id: &str,
-        action: &Action,
-    ) -> Result<Vec<runner_core::event::Event>> {
+    async fn review_project(&self, call_id: &str, action: &Action) -> Result<Reviewed> {
         self.review_action(call_id, action).await
     }
 

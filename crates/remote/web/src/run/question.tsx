@@ -83,8 +83,8 @@ function Card({ event, asks, agent, reviewer, warning, here, about, scope, patch
       {!isFolded && (
         <div className="typing:hidden">
           <div className="-mx-1 mt-3 grid max-h-[min(40dvh,24rem)] grid-cols-[minmax(0,1fr)] gap-2.5 overflow-y-auto overscroll-contain px-1">
+            {reviewer && <Says who="Why you’re being asked" what={reviewer} />}
             {agent && <Says who="The agent says" what={agent} />}
-            {reviewer && <Says who="The reviewer says" what={reviewer} />}
             {(here || about) && <p className="text-small text-quiet wrap-anywhere">{about ?? where}</p>}
             {!isSaid && scope && <Text text={scope} className="max-h-none bg-ground text-ink" />}
             {patch && <Patch patch={patch} className="max-h-none bg-ground text-ink" />}

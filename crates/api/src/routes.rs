@@ -145,6 +145,8 @@ pub const RUNNER_SETUP: &str = "/v1/runner/runs/{run}/setup";
 pub const PROJECT_ACTION: &str = "/v1/runner/runs/{run}/project-action";
 /// POST [`crate::project::Review`]: saved decision and tool result, or ask the user.
 pub const PROJECT_REVIEW: &str = "/v1/runner/runs/{run}/project-review";
+/// Older runners expect just the array of saved events, even when it is empty.
+pub const REVIEW_REASON: &str = "reason=1";
 /// Any method: passed on to the user's web server `{server}`, with what
 /// signs the user in to it, and its answer passed back.
 pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";
