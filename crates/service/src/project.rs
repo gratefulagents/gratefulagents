@@ -217,17 +217,18 @@ async fn attach(tx: &mut Transaction<'_, Sqlite>, id: &str, folder: &str) -> Res
     .bind(id)
     .execute(&mut **tx)
     .await?;
-    ensure!(
-        added.rows_affected() == 1,
-        "This folder is already in a project."
-    );
+    if added.rows_affected() == 0 {
+        let other = owner(tx, folder).await?.context(GONE)?;
+        let name = by_id(tx, &other).await?.title();
+        bail!("“{folder}” already belongs to the project “{name}”.");
+    }
     Ok(())
 }
 
-/// Whether the project can have one more folder.
-fn extends(project: &Project) -> Result<()> {
+/// Whether the project can take this many more folders.
+fn extends(project: &Project, count: usize) -> Result<()> {
     ensure!(
-        project.workspaces.len() < MAX_WORKSPACES,
+        project.workspaces.len() + count <= MAX_WORKSPACES,
         "A project can have up to {MAX_WORKSPACES} workspaces."
     );
     // Several are told apart by their paths, and one from before may have a
@@ -249,7 +250,7 @@ pub(crate) async fn adopt(
     if let Some(owner) = owner(tx, folder).await? {
         return Ok(owner == id);
     }
-    extends(&by_id(tx, id).await?)?;
+    extends(&by_id(tx, id).await?, 1)?;
     local(&here(folder.into()))?;
     attach(tx, id, folder).await?;
     Ok(true)
@@ -389,6 +390,37 @@ impl Service {
         Ok(project)
     }
 
+    /// Add the selected folders together. A folder with runs can't be detached
+    /// to undo a partial addition, so keep the whole selection in one write.
+    pub async fn attach_folders(&self, id: &str, workspaces: &[Workspace]) -> Result<Project> {
+        ensure!(!workspaces.is_empty(), "Choose at least one folder.");
+        // Check the disk before taking the writer lock. Keep picker order.
+        let mut folders = Vec::new();
+        for workspace in workspaces {
+            let folder = self
+                .original(workspace)
+                .with_context(|| format!("Couldn’t add “{}”", workspace.location))?;
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        if let Some(background) = &self.0.background {
+            background.check_workspaces().await?;
+        }
+        let mut tx = self.0.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let before = by_id(&mut tx, id).await?;
+        folders.retain(|folder| !before.workspaces.iter().any(|w| w.location == *folder));
+        ensure!(
+            !folders.is_empty(),
+            "This project already has the selected folders."
+        );
+        extends(&before, folders.len())?;
+        for folder in folders {
+            attach(&mut tx, id, &folder).await?;
+        }
+        self.finish_project(tx, id, Some(before)).await
+    }
+
     /// Change a project's name or folders, archive it or delete it. Only its
     /// notes have a version, so this never gets in the way of someone who is
     /// editing them. Returns it as it is now, or as it was if it is gone.
@@ -397,25 +429,29 @@ impl Service {
         if let Organize::Delete { id } = change {
             return self.delete_project(id).await;
         }
+        if let Organize::Attach { id, workspace } = change {
+            return self
+                .attach_folders(id, std::slice::from_ref(workspace))
+                .await;
+        }
         // Look at the disk before anyone has to wait for the database.
         let folder = match change {
             Organize::Create {
                 workspace: Some(workspace),
                 ..
-            }
-            | Organize::Attach { workspace, .. } => self.original(workspace)?,
+            } => self.original(workspace)?,
             // This one can be gone from the disk.
             Organize::Detach { workspace, .. } => local(workspace)?,
             _ => String::new(),
         };
-        match (&self.0.background, change) {
-            (Some(background), Organize::Attach { .. }) => background.check_workspaces().await?,
-            // An older one would go on as if nothing had changed.
-            (
-                Some(background),
-                Organize::Servers { .. } | Organize::Archive { archived: true, .. },
-            ) => background.check_projects().await?,
-            _ => {}
+        // An older one would go on as if nothing had changed.
+        if let Some(background) = &self.0.background
+            && matches!(
+                change,
+                Organize::Servers { .. } | Organize::Archive { archived: true, .. }
+            )
+        {
+            background.check_projects().await?;
         }
         let mut tx = self.0.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let before = match change {
@@ -457,11 +493,6 @@ impl Service {
                 keep_servers(&mut tx, id, servers).await?;
                 id.clone()
             }
-            Organize::Attach { id, .. } => {
-                extends(before.as_ref().context(GONE)?)?;
-                attach(&mut tx, id, &folder).await?;
-                id.clone()
-            }
             Organize::Detach { id, .. } => {
                 ensure!(
                     owner(&mut tx, &folder).await?.as_ref() == Some(id),
@@ -482,22 +513,31 @@ impl Service {
                     .await?;
                 id.clone()
             }
-            Organize::Delete { .. } => unreachable!("done above"),
+            Organize::Attach { .. } | Organize::Delete { .. } => unreachable!("done above"),
         };
-        let project = by_id(&mut tx, &id).await?;
+        self.finish_project(tx, &id, before).await
+    }
+
+    async fn finish_project(
+        &self,
+        mut tx: Transaction<'_, Sqlite>,
+        id: &str,
+        before: Option<Project>,
+    ) -> Result<Project> {
+        let project = by_id(&mut tx, id).await?;
         // The conversation goes by the project's name, unless the user gave it
         // one of its own.
         let was = before.map(|before| before.title());
         if was.as_ref().is_some_and(|was| *was != project.title()) {
             sqlx::query("UPDATE runs SET title = ? WHERE coordinates = ? AND title = ?")
                 .bind(project.title())
-                .bind(&id)
+                .bind(id)
                 .bind(was)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        self.0.changed(&id);
+        self.0.changed(id);
         Ok(project)
     }
 
