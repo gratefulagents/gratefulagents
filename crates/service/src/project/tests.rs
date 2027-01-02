@@ -708,6 +708,60 @@ async fn only_a_folder_of_the_users_own_on_this_mac_can_be_added() -> Result<()>
 }
 
 #[tokio::test]
+async fn adding_folders_together_keeps_their_order_and_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = open(&root.path().join("home")).await?;
+    let [base, web, api] = ["base", "web", "api"].map(|name| root.path().join(name));
+    for dir in [&base, &web, &api] {
+        std::fs::create_dir(dir)?;
+    }
+    let earlier = run(&app, &web).await?;
+    let id = created(&app, "Shop", Some(&base)).await?.id.unwrap();
+    let folders = [&web, &base, &web.join(""), &api].map(|path| workspace(path));
+    let now = app.attach_folders(&id, &folders).await?;
+    assert_eq!(
+        now.workspaces,
+        [workspace(&base), workspace(&web), workspace(&api)]
+    );
+    assert_eq!(app.project(&earlier.id).await?, now);
+    assert!(detached(&app, &id, &web).await.is_err());
+    assert!(app.attach_folders(&id, &folders).await.is_err());
+    assert_eq!(app.project_by_id(&id).await?, now);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_conflict_or_missing_folder_leaves_the_whole_selection_alone() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = open(&root.path().join("home")).await?;
+    let [web, api, missing] = ["web", "api", "missing"].map(|name| root.path().join(name));
+    std::fs::create_dir(&web)?;
+    std::fs::create_dir(&api)?;
+    let earlier = run(&app, &web).await?;
+    let other = created(&app, "Other", Some(&api)).await?;
+    let empty = created(&app, "Shop", None).await?;
+    let id = empty.id.as_deref().unwrap();
+    for problem in [&api, &missing] {
+        let folders = [workspace(&web), workspace(problem)];
+        let error = app.attach_folders(id, &folders).await.unwrap_err();
+        assert!(
+            error.to_string().contains(problem.to_str().unwrap()),
+            "{error:#}"
+        );
+        if problem == &api {
+            assert!(error.to_string().contains("Other"), "{error}");
+        }
+        assert_eq!(app.project_by_id(id).await?, empty);
+        assert!(app.project(&earlier.id).await?.id.is_none());
+        assert_eq!(
+            app.project_by_id(other.id.as_deref().unwrap()).await?,
+            other
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_folder_is_never_taken_from_its_project_and_there_is_a_limit() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
@@ -735,10 +789,19 @@ async fn a_folder_is_never_taken_from_its_project_and_there_is_a_limit() -> Resu
         "it would take the folder"
     );
     assert_eq!(app.projects().await?.len(), 2);
-    for folder in &folders[1..MAX_WORKSPACES] {
+    for folder in &folders[1..MAX_WORKSPACES - 1] {
         attached(&app, &full, folder).await?;
     }
     let last = folders.last().unwrap();
+    let fits = &folders[MAX_WORKSPACES - 1];
+    let both = [workspace(fits), workspace(last)];
+    let error = app.attach_folders(&full, &both).await.unwrap_err();
+    assert!(error.to_string().contains("up to"), "{error}");
+    assert_eq!(
+        app.project_by_id(&full).await?.workspaces.len(),
+        MAX_WORKSPACES - 1
+    );
+    attached(&app, &full, fits).await?;
     let error = attached(&app, &full, last).await.unwrap_err();
     assert!(error.to_string().contains("up to"), "{error}");
     let kept: Vec<_> = folders[..MAX_WORKSPACES]

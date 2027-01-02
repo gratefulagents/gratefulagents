@@ -3,8 +3,9 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::{Context as _, Result, ensure};
 use api::automation::Target;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -367,6 +368,10 @@ pub(super) struct Edit {
     name: Entity<InputState>,
     location: Entity<InputState>,
     branch: Entity<InputState>,
+    /// Keep the typed path until the user confirms the selection.
+    folders: Vec<Workspace>,
+    folder_error: Option<SharedString>,
+    add: FocusHandle,
     pub(super) removing: Option<Workspace>,
     /// The user's MCP servers, or why they couldn't be read.
     pub(super) servers: Result<Vec<McpServer>, SharedString>,
@@ -380,9 +385,12 @@ impl Edit {
                     .placeholder(hint)
                     .default_value(value.to_owned())
             });
-            cx.subscribe(&input, |page, _, event, cx| {
+            cx.subscribe(&input, |page, field, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     page.error = None;
+                    if field == page.workspaces.location {
+                        page.workspaces.folder_error = None;
+                    }
                     cx.notify();
                 }
             })
@@ -396,14 +404,72 @@ impl Edit {
                 if place == Place::Cloud {
                     "https://github.com/owner/repository"
                 } else {
-                    "Choose a folder or enter its path"
+                    "Choose folders or enter a path"
                 },
             ),
             branch: field("main", "Branch"),
+            folders: Vec::new(),
+            folder_error: None,
+            add: cx.focus_handle().tab_stop(true),
             removing: None,
             servers: Ok(Vec::new()),
         }
     }
+}
+
+fn choose_folders(cx: &App) -> impl Future<Output = Result<Option<Vec<PathBuf>>>> + use<> {
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: true,
+        prompt: Some("Choose".into()),
+    });
+    async move { chosen.await?.context("Couldn’t choose folders") }
+}
+
+/// None means the picker closed without replacing what the user had.
+fn selection(paths: Option<Vec<PathBuf>>, current: &[Workspace]) -> Result<Option<Vec<Workspace>>> {
+    let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
+        return Ok(None);
+    };
+    let mut folders: Vec<Workspace> = Vec::new();
+    for (at, path) in paths.into_iter().enumerate() {
+        if current
+            .iter()
+            .chain(&folders)
+            .any(|w| Path::new(&w.location) == path)
+        {
+            continue;
+        }
+        let location = path.into_os_string().into_string().map_err(|_| {
+            anyhow::anyhow!("A folder name isn’t valid text. Choose other folders.")
+        })?;
+        let folder = Workspace {
+            location,
+            branch: String::new(),
+        };
+        // A single-line field must not turn a picked name into a different path.
+        folder
+            .check()
+            .with_context(|| format!("Folder {}", at + 1))?;
+        folders.push(folder);
+        ensure!(
+            current.len() + folders.len() <= MAX_WORKSPACES,
+            "Choose fewer folders. A project can have up to {MAX_WORKSPACES} workspaces, and this one has {}.",
+            current.len()
+        );
+    }
+    ensure!(
+        !folders.is_empty(),
+        "The selected folders are already in this project."
+    );
+    Ok(Some(folders))
+}
+
+// A batch is local to this Mac, not part of the server protocol.
+enum Change {
+    Project(Organize),
+    Folders { id: String, folders: Vec<Workspace> },
 }
 
 impl Page {
@@ -463,21 +529,38 @@ impl Page {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.change_project(Change::Project(change), window, cx);
+    }
+
+    fn change_project(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.error = None;
+        let adding = matches!(
+            change,
+            Change::Folders { .. } | Change::Project(Organize::Attach { .. })
+        );
+        let local_add = adding && !self.in_cloud();
+        if local_add {
+            self.workspaces.folder_error = None;
+        }
         self.workspaces.removing = None;
         cx.notify();
         let (store, main) = (self.store.clone(), self.main.clone());
-        let adding = matches!(change, Organize::Attach { .. });
         let deleted = match &change {
-            Organize::Delete { id } => Some((store.place, id.clone())),
+            Change::Project(Organize::Delete { id }) => Some((store.place, id.clone())),
             _ => None,
         };
         let writing = tokio::spawn(async move {
-            let refused = match store.organize(&change).await {
+            let result = match change {
+                Change::Project(change) => store.organize(&change).await,
+                Change::Folders { id, folders } => {
+                    store.service.attach_folders(&id, &folders).await
+                }
+            };
+            let refused = match result {
                 Ok(project) => return (Some(project), None),
                 Err(error) => error,
             };
@@ -509,8 +592,14 @@ impl Page {
                     }
                 }
                 if let Some(error) = refused {
-                    this.error = Some(format!("{error:#}").into());
+                    if local_add {
+                        this.workspaces.folder_error =
+                            Some(format!("No folders were added. {error:#}").into());
+                    } else {
+                        this.error = Some(format!("{error:#}").into());
+                    }
                 } else if adding {
+                    this.workspaces.folders.clear();
                     this.workspaces
                         .location
                         .update(cx, |field, cx| field.set_value("", window, cx));
@@ -526,23 +615,30 @@ impl Page {
     }
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose Folder".into()),
-        });
+        let chosen = choose_folders(cx);
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(path) = paths.first()
-            {
-                this.update_in(cx, |this, window, cx| {
-                    this.workspaces.location.update(cx, |input, cx| {
-                        input.set_value(path.to_string_lossy().into_owned(), window, cx);
-                    });
-                })
-                .ok();
-            }
+            let result = chosen.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(project) = &this.project else { return };
+                let edit = &mut this.workspaces;
+                match result.and_then(|paths| selection(paths, &project.workspaces)) {
+                    Ok(None) => return,
+                    Err(error) => edit.folder_error = Some(format!("{error:#}").into()),
+                    Ok(Some(folders)) => {
+                        edit.folder_error = None;
+                        if let [folder] = folders.as_slice() {
+                            edit.location.update(cx, |input, cx| {
+                                input.set_value(folder.location.clone(), window, cx);
+                            });
+                        } else {
+                            edit.folders = folders;
+                            edit.add.focus(window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -780,13 +876,27 @@ impl Page {
 
     fn add_workspace(&self, id: &str, cx: &Context<Self>) -> Div {
         let what = self.kind();
+        let fields = &self.workspaces;
+        let problem = fields.folder_error.clone().map(|error| {
+            theme::problem(
+                "folder-error",
+                error,
+                cx.listener(|this, _, _, cx| {
+                    this.workspaces.folder_error = None;
+                    cx.notify();
+                }),
+                cx,
+            )
+        });
+        if !fields.folders.is_empty() {
+            return self.selected_folders(id, cx).children(problem);
+        }
         if self.targets.len() >= MAX_WORKSPACES {
-            return theme::note(cx).child(format!(
+            return theme::note(cx).children(problem).child(format!(
                 "A project can have {MAX_WORKSPACES} workspaces, and this one has them all."
             ));
         }
         let cloud = self.in_cloud();
-        let fields = &self.workspaces;
         let location = fields.location.read(cx).value().to_string();
         let branch = match cloud {
             true => fields.branch.read(cx).value().trim().to_owned(),
@@ -826,8 +936,8 @@ impl Page {
                     .ghost()
                     .small()
                     .icon(theme::icon(IconName::FolderOpen, cx))
-                    .accessibility_label("Choose folder")
-                    .tooltip("Choose a folder")
+                    .accessibility_label("Choose folders…")
+                    .tooltip("Choose one or more folders…")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)));
                 let input = input.aria_label("Folder path").suffix(browse);
@@ -844,5 +954,137 @@ impl Page {
             cx,
         )
         .child(row.child(add))
+        .children(problem)
+    }
+
+    fn selected_folders(&self, id: &str, cx: &Context<Self>) -> Div {
+        let folders = &self.workspaces.folders;
+        let rows = folders.iter().map(|folder| {
+            let path = folder.location.clone();
+            let remove = Button::new(format!("unselect-{path}"))
+                .small()
+                .ghost()
+                .icon(theme::icon(IconName::Close, cx))
+                .accessibility_label(format!("Remove {path} from the selection"))
+                .tooltip("Remove from the selection")
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let edit = &mut this.workspaces;
+                    edit.folders.retain(|w| w.location != path);
+                    edit.folder_error = None;
+                    if edit.folders.is_empty() {
+                        edit.location
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    cx.notify();
+                }));
+            settings::row()
+                .child(settings::lane(theme::icon(Extra::Folder, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .child(crate::app::short(Path::new(&folder.location))),
+                )
+                .child(remove)
+        });
+        let cancel = Button::new("cancel-folders")
+            .outline()
+            .label("Cancel")
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                let edit = &mut this.workspaces;
+                edit.folders.clear();
+                edit.folder_error = None;
+                edit.location
+                    .update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+            }));
+        let id = id.to_owned();
+        let add = Button::new("attach-workspace")
+            .track_focus(&self.workspaces.add)
+            .primary()
+            .label(match folders.len() {
+                1 => "Add folder".into(),
+                n => format!("Add {n} folders"),
+            })
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let change = Change::Folders {
+                    id: id.clone(),
+                    folders: this.workspaces.folders.clone(),
+                };
+                this.change_project(change, window, cx);
+            }));
+        settings::section(
+            "Add folders",
+            "Existing runs in these folders join this project. Folders with runs can’t be removed.",
+            None,
+            cx,
+        )
+        .child(settings::rows(rows, cx))
+        .child(h_flex().gap_2().justify_end().child(cancel).child(add))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_WORKSPACES, Workspace, selection};
+
+    fn folder(path: &str) -> Workspace {
+        Workspace {
+            location: path.into(),
+            branch: String::new(),
+        }
+    }
+
+    #[cfg(feature = "driver")]
+    #[gpui_kit::test]
+    async fn the_picker_accepts_several_directories_or_cancel(cx: &mut gpui_kit::TestAppContext) {
+        let chosen = cx.update(|cx| super::choose_folders(cx));
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.multiple && options.directories && !options.files);
+            Some(vec!["/web".into(), "/api".into()])
+        });
+        let picked = selection(chosen.await.unwrap(), &[]).unwrap().unwrap();
+        assert_eq!(picked, [folder("/web"), folder("/api")]);
+
+        let again = cx.update(|cx| super::choose_folders(cx));
+        cx.simulate_path_prompt_response(|_| None);
+        assert!(selection(again.await.unwrap(), &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelling_or_choosing_nothing_leaves_the_path_alone() {
+        for cancelled in [None, Some(Vec::new())] {
+            assert_eq!(selection(cancelled, &[]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn the_selection_keeps_each_new_folder_once_in_picker_order() {
+        let current = [folder("/old")];
+        let paths = ["/z", "/old/", "/other/z", "/z/.", "/a b"];
+        let picked = selection(Some(paths.map(Into::into).into()), &current)
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked, [folder("/z"), folder("/other/z"), folder("/a b")]);
+        assert!(selection(Some(vec!["/old".into()]), &current).is_err());
+        assert!(selection(Some(vec!["/web\napi".into()]), &current).is_err());
+    }
+
+    #[test]
+    fn the_last_space_fits_one_new_folder_but_never_part_of_a_selection() {
+        let current: Vec<_> = (1..MAX_WORKSPACES)
+            .map(|n| folder(&format!("/{n}")))
+            .collect();
+        let one = selection(Some(vec!["/one".into()]), &current).unwrap();
+        assert_eq!(one, Some(vec![folder("/one")]));
+        let again = vec!["/1".into(), "/one".into(), "/one/".into()];
+        assert_eq!(selection(Some(again), &current).unwrap(), one);
+        let too_many = vec!["/one".into(), "/two".into()];
+        let error = selection(Some(too_many), &current).unwrap_err();
+        assert!(error.to_string().contains(&MAX_WORKSPACES.to_string()));
     }
 }
