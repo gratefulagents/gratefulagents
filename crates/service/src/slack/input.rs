@@ -12,7 +12,7 @@ use runner_core::Provider;
 use serde_json::{Value, json};
 use slack_kit::input::{self, Admission, command, options, root, task};
 use slack_kit::web::{Failure, receive};
-use slack_kit::{code, context, field, question, read, sensitive};
+use slack_kit::{code, context, field, question, read, sensitive, views};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -25,7 +25,7 @@ impl Local {
         let start = if self.repos.is_empty() {
             "Each new run starts in its own empty folder on your Mac. You can ask me to clone a repository in your message."
         } else {
-            "Each new run starts in a separate Git worktree on your Mac. Use `repo=folder` or `branch=main` to choose one. Use `!changes` to review it or `!link RUN_ID` in a DM to connect a worktree."
+            "Choose New run in Home to pick a repository and branch. Each run gets a separate worktree on your Mac. Use `!changes` to review it or `!link RUN_ID` in a DM to connect a worktree."
         };
         let mut help = format!(
             "{start} Reply in the thread to steer the run. Use `model=opus` or `effort=high` when starting a run.\n\
@@ -378,6 +378,12 @@ impl Local {
             None
         };
         match cmd {
+            "!help" if direct => {
+                let text = self.help();
+                let blocks = views::guide(&text, self.kit_project());
+                self.web.post(channel, dest, &text, blocks).await?;
+                return Ok(());
+            }
             "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {

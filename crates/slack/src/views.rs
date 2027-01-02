@@ -6,11 +6,7 @@ use runner_core::changes::{Changed, Changes};
 use runner_core::tools::visible;
 use serde_json::{Value, json};
 
-use crate::{Project, on_repository};
-
-fn plain(text: &str) -> Value {
-    json!({"type": "plain_text", "text": text, "emoji": false})
-}
+use crate::{Project, button, literal as plain, on_repository};
 
 fn bold(text: &str) -> Value {
     json!({"type": "text", "text": text, "style": {"bold": true}})
@@ -22,10 +18,6 @@ fn section(text: &str) -> Value {
 
 fn context(text: &str) -> Value {
     json!({"type": "context", "elements": [plain(text)]})
-}
-
-fn button(action: &str, label: &str, value: &str) -> Value {
-    json!({"type": "button", "action_id": action, "text": plain(label), "value": value})
 }
 
 // Keep both the owner and the distinguishing end of a long name.
@@ -115,18 +107,10 @@ fn controls(run: &Run) -> Value {
         button["accessibility_label"] = json!(name(&format!("{label}: {title}"), 75));
         button
     };
-    let status = if asking(run) {
-        "DM me the request"
-    } else {
-        "DM me an update"
-    };
-    let mut buttons = vec![control("status", status)];
-    if run.status != Status::Moved {
-        let label = if active(run) { "Steer" } else { "Resume" };
-        buttons.push(control("resume", label));
-        if on_repository(run) {
-            buttons.push(control("changes", "Review changes"));
-        }
+    let label = if active(run) { "Steer" } else { "Resume" };
+    let mut buttons = vec![control("resume", label)];
+    if on_repository(run) {
+        buttons.push(control("changes", "Review changes"));
     }
     if active(run) {
         let mut stop = control("stop", "Stop");
@@ -137,11 +121,28 @@ fn controls(run: &Run) -> Value {
             "confirm": plain("Stop run"), "deny": plain("Cancel"), "style": "danger"
         });
         buttons.push(stop);
-    } else if run.status != Status::Moved && on_repository(run) {
-        buttons.push(control("test", "Run tests"));
-        buttons.push(control("pr", "Draft PR"));
     }
     json!({"type": "actions", "elements": buttons})
+}
+
+fn start(project: Option<Project<'_>>) -> Vec<Value> {
+    let mut buttons = vec![button("new", "New run", "new")];
+    if let Some(project) = project {
+        buttons.push(button("project", "Project conversation", project.id));
+        if project.conversation {
+            buttons.reverse();
+        }
+    }
+    buttons[0]["style"] = json!("primary");
+    buttons
+}
+
+/// The same choices as Home, in the owner's welcome and help messages.
+pub fn guide(text: &str, project: Option<Project<'_>>) -> Vec<Value> {
+    vec![
+        json!({"type":"section","text":{"type":"mrkdwn","text":text,"verbatim":true}}),
+        json!({"type":"actions","elements":start(project)}),
+    ]
 }
 
 const NO_REPOS: &str =
@@ -167,21 +168,20 @@ pub fn home(
         None => "Your Slack runs".into(),
     };
     let mut blocks = vec![json!({"type": "header", "text": plain(&heading)})];
-    let mut new = button("new", "New run", "new");
-    new["style"] = json!("primary");
     if let Some(repo) = repos.first() {
-        let mut defaults = format!("Default: {}", target(repo, branch));
+        let mut defaults = format!("New runs start in {}.", target(repo, branch));
         if repos.len() > 1 {
-            defaults.push_str(&format!("  ·  {} repositories available", repos.len()));
+            defaults.push_str(" Choose New run to pick another repository.");
         }
         blocks.push(context(&defaults));
     } else {
         blocks.push(context(NO_REPOS));
     }
     if let Some(project) = project {
-        blocks.push(context(&project.hint().replace('`', "")));
+        blocks.push(context(project.hint()));
     }
-    let buttons = [new, button("refresh", "Refresh", "refresh")];
+    let mut buttons = start(project);
+    buttons.push(button("refresh", "Refresh", "refresh"));
     blocks.push(json!({"type": "actions", "elements": buttons}));
     if drafts > 0 {
         let noun = if drafts == 1 { "reply" } else { "replies" };
@@ -191,9 +191,7 @@ pub fn home(
     }
     if runs.is_empty() {
         blocks.push(json!({"type": "divider"}));
-        blocks.push(section(
-            "No runs yet. Choose New run to describe a task. gratefulagents will send updates by DM.",
-        ));
+        blocks.push(section("No runs yet. Replies will appear in your DMs."));
     }
     for entry in runs.iter().take(10) {
         blocks.push(json!({"type": "divider"}));
@@ -213,7 +211,9 @@ pub fn home(
         if !entry.prs.is_empty() {
             blocks.push(json!({"type":"section","text":{"type":"mrkdwn","text":entry.prs.trim(),"verbatim":true}}));
         }
-        blocks.push(controls(&entry.run));
+        if entry.run.status != Status::Moved {
+            blocks.push(controls(&entry.run));
+        }
     }
     json!({"type": "home", "blocks": blocks})
 }
@@ -225,6 +225,65 @@ fn task(label: &str, example: &str, optional: bool) -> Value {
             "type": "plain_text_input", "action_id": "value", "multiline": true,
             "max_length": 3000, "focus_on_load": !optional, "placeholder": plain(example)
         }
+    })
+}
+
+pub fn conversation(project: Project<'_>) -> Value {
+    json!({
+        "type": "modal", "callback_id": "project", "private_metadata": project.id,
+        "title": plain("Project conversation"), "submit": plain("Send"), "close": plain("Cancel"),
+        "blocks": [
+            section(&format!("This goes to the project conversation for “{}” in gratefulagents. Replies go to your DMs.", name(project.title, 100))),
+            task("Message", "Write a message", false)
+        ]
+    })
+}
+
+fn picker(label: &str, options: &[Value], selected: &Value) -> Value {
+    json!({
+        "type": "input", "block_id": "repo", "label": plain(label),
+        "element": {
+            "type": "static_select", "action_id": "value", "options": options,
+            "initial_option": selected, "show_search_input": options.len() > 8
+        }
+    })
+}
+
+/// The global shortcut has no preceding choice of run or conversation.
+pub fn compose(project: Project<'_>, repos: &[String], branch: &str) -> Value {
+    let label = format!("Project conversation · {}", name(project.title, 52));
+    let mut options = vec![json!({"text":plain(&label), "value":"project"})];
+    if repos.is_empty() {
+        options.push(json!({"text":plain("New run · empty folder"), "value":"run:"}));
+    } else {
+        for repo in repos {
+            let label = format!("New run · {}", name(repo, 65));
+            options.push(json!({"text":plain(&label), "value":format!("run:{repo}")}));
+        }
+    }
+    let selected = if project.conversation {
+        &options[0]
+    } else {
+        &options[1]
+    };
+    let mut blocks = vec![picker("Send to", &options, selected)];
+    if !repos.is_empty() {
+        let default = if branch.is_empty() {
+            "Use the branch set in the project".into()
+        } else {
+            format!("Use {}", name(branch, 140))
+        };
+        blocks.push(json!({
+            "type":"input", "block_id":"branch", "optional":true,
+            "label":plain("Base branch for new runs"),
+            "element":{"type":"plain_text_input", "action_id":"value", "max_length":255,
+                "placeholder":plain(&default)}
+        }));
+    }
+    blocks.push(task("Message", "Write a message", false));
+    json!({
+        "type":"modal", "callback_id":"compose", "private_metadata":project.id,
+        "title":plain("New message"), "submit":plain("Send"), "close":plain("Cancel"), "blocks":blocks
     })
 }
 
@@ -246,11 +305,7 @@ pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
     let Some(first) = own.or(options.first()) else {
         view["blocks"] = json!([
             context(NO_REPOS),
-            task(
-                "Task",
-                "Clone https://github.com/owner/repo and explain how to run its tests.",
-                false
-            )
+            task("Task", "Describe what you want done", false)
         ]);
         return view;
     };
@@ -270,16 +325,9 @@ pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
         base["hint"] = plain("Leave this empty for the branch set in the project.");
     }
     view["blocks"] = json!([
-        {
-            "type": "input", "block_id": "repo", "label": plain("Repository"),
-            "element": {
-                "type": "static_select", "action_id": "value", "options": options,
-                "initial_option": first, "show_search_input": options.len() > 8,
-                "placeholder": plain("Choose a repository")
-            }
-        },
+        picker("Repository", &options, first),
         base,
-        task("Task", "Fix the sign-in timeout, add a regression test and open a draft PR.", false)
+        task("Task", "Describe what you want done", false)
     ]);
     view
 }
@@ -321,7 +369,7 @@ pub fn resume(run: &Run) -> Value {
         } else {
             "What should gratefulagents do next?"
         },
-        "Cover the expired link case and run the sign-in tests.",
+        "Write a message",
         false,
     ));
     json!({
@@ -427,7 +475,7 @@ pub fn changes(run: &Run, changes: &Changes) -> Value {
     blocks.push(json!({"type": "divider"}));
     blocks.push(task(
         "Follow-up for gratefulagents",
-        "Add a test for this case, then open a pull request.",
+        "Write a message",
         true,
     ));
     json!({
@@ -508,6 +556,7 @@ mod tests {
         assert_eq!(actions[0]["action_id"], "new");
         assert_eq!(actions[0]["style"], "primary");
         assert_eq!(actions[1]["action_id"], "refresh");
+        assert_eq!(actions.as_array().unwrap().len(), 2);
         let text = view.to_string();
         assert!(text.contains("acme/site on main"));
         assert!(text.contains("1 draft reply"));
@@ -569,25 +618,26 @@ mod tests {
             .iter()
             .filter(|b| b["type"] == "actions")
             .collect();
-        assert_eq!(rows.len(), 11);
-        for (i, row) in rows[1..].iter().enumerate() {
+        let available = runs.iter().take(10).filter(|r| r.status != Moved);
+        assert_eq!(rows.len(), 1 + available.clone().count());
+        for (run, row) in available.zip(&rows[1..]) {
             let buttons = row["elements"].as_array().unwrap();
             let find = |id: &str| buttons.iter().find(|b| b["action_id"] == id);
             for button in buttons {
-                assert_eq!(button["value"], runs[i].id);
+                assert_eq!(button["value"], run.id);
                 let label = button["accessibility_label"].as_str().unwrap();
                 assert!(label.chars().count() <= 75);
             }
-            assert!(find("status").is_some());
-            assert_eq!(find("changes").is_some(), runs[i].status != Moved);
-            assert_eq!(find("resume").is_some(), runs[i].status != Moved);
-            if i < 2 {
+            assert!(find("changes").is_some());
+            assert!(find("resume").is_some());
+            if active(run) {
+                assert_eq!(buttons.len(), 3);
                 assert_eq!(find("resume").unwrap()["text"]["text"], "Steer");
                 let stop = find("stop").unwrap();
                 assert_eq!(stop["confirm"]["style"], "danger");
                 assert_eq!(stop["confirm"]["text"]["type"], "plain_text");
             } else {
-                assert!(find("stop").is_none());
+                assert_eq!(buttons.len(), 2);
             }
         }
     }
@@ -605,18 +655,69 @@ mod tests {
             prs: String::new(),
         };
         let project = |conversation| Project {
+            id: "p1",
             title: "Acme",
             conversation,
         };
-        for (conversation, says) in [(false, "Send !project"), (true, "Send !new")] {
-            let view = home(&[], "", Some(project(conversation)), &[], 0);
+        for (conversation, first, second) in [(false, "new", "project"), (true, "project", "new")] {
+            let own = Some(project(conversation));
+            let view = home(&[], "", own, &[], 0);
             assert_eq!(blocks(&view)[0]["text"]["text"], "Acme  ·  Slack runs");
-            assert!(view.to_string().contains(says));
+            let guide = guide("Welcome", own);
+            for row in [&blocks(&view)[3], &guide[1]] {
+                let elements = &row["elements"];
+                assert_eq!(elements[0]["action_id"], first);
+                assert_eq!(elements[0]["style"], "primary");
+                assert_eq!(elements[1]["action_id"], second);
+                assert!(elements[1]["style"].is_null());
+            }
         }
+        let form = conversation(project(false));
+        check_task(&form, false);
+        assert_eq!(form["callback_id"], "project");
+        assert_eq!(form["private_metadata"], "p1");
+        assert!(form.to_string().contains("Acme"));
+        assert_eq!(blocks(&form).len(), 2);
         let view = home(&[], "", Some(project(true)), &[lead], 0);
         let text = view.to_string();
         assert!(text.contains("Project conversation") && !text.contains("acme/site"));
         assert!(text.contains("resume") && !text.contains("Review changes"));
+    }
+
+    #[test]
+    fn shortcut_names_the_conversation_and_each_new_run() {
+        let title = "長".repeat(120);
+        let project = Project {
+            id: "p1",
+            title: &title,
+            conversation: true,
+        };
+        let repos = ["web".into(), "project".into(), "x".repeat(100)];
+        let view = compose(project, &repos, "HEAD");
+        check_task(&view, false);
+        assert_eq!(view["private_metadata"], "p1");
+        let menu = &view["blocks"][0]["element"];
+        let options = menu["options"].as_array().unwrap();
+        assert_eq!(menu["initial_option"], options[0]);
+        assert_eq!(options[0]["value"], "project");
+        assert_eq!(options[2]["value"], "run:project");
+        assert_eq!(options.len(), repos.len() + 1);
+        for option in options {
+            assert!(option["text"]["text"].as_str().unwrap().chars().count() <= 75);
+        }
+        let view = compose(
+            Project {
+                conversation: false,
+                ..project
+            },
+            &[],
+            "",
+        );
+        assert_eq!(blocks(&view).len(), 2);
+        assert_eq!(
+            view["blocks"][0]["element"]["initial_option"]["value"],
+            "run:"
+        );
     }
 
     #[test]

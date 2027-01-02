@@ -10,14 +10,7 @@ features:
     display_name: gratefulagents
     always_online: true
   agent_view:
-    agent_description: Send a task here or mention gratefulagents in a connected channel. Reply in the thread to steer the run.
-    suggested_prompts:
-      - title: Tour the repository
-        message: Explain the main parts of this repository and where to start reading. Don't change any files.
-      - title: Show my runs
-        message: "!runs"
-      - title: How to use gratefulagents
-        message: "!help"
+    agent_description: Send a task here or open Home to choose where to work. Reply in the thread to continue.
   app_home:
     home_tab_enabled: true
     messages_tab_enabled: true
@@ -31,9 +24,9 @@ features:
       callback_id: from_message
       description: Use this message to start a run in your DM with gratefulagents.
     - type: global
-      name: New gratefulagents run
+      name: Message gratefulagents
       callback_id: new
-      description: Choose a repository and branch and describe a new task.
+      description: Start a run or message the connected project’s conversation.
 
 oauth_config:
   scopes:

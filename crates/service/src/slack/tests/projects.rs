@@ -113,6 +113,8 @@ async fn a_projects_own_slack_works_in_its_folders_and_reaches_its_conversation(
             "Still quiet.",
             "Nothing.",
             "Checked.",
+            "Ready.",
+            "Friday.",
         ];
         let model = Script::new(words.map(says), &[]);
         let mut slack = Slack::new().await?;
@@ -131,11 +133,10 @@ async fn a_projects_own_slack_works_in_its_folders_and_reaches_its_conversation(
         assert_eq!(own.repos, [web.to_str().unwrap()]);
         assert_eq!(own.branch, "HEAD");
         let greeting = slack.posts.recv().await.context("no welcome")?;
-        let greeting = greeting["text"].as_str().context("no words")?;
-        assert!(
-            greeting.contains("*Acme*") && greeting.contains("!project"),
-            "{greeting}"
-        );
+        assert!(greeting["text"].as_str().unwrap().contains("*Acme*"));
+        let choices = &greeting["blocks"][1]["elements"];
+        assert_eq!(choices[0]["action_id"], "new");
+        assert_eq!(choices[1]["action_id"], "project");
         let mut socket = slack.live_for(&app, Some(&id)).await?;
         assert!(app.slack(None).await?.config.is_none());
         let connections = app.slack_connections().await?.unwrap();
@@ -179,7 +180,7 @@ async fn a_projects_own_slack_works_in_its_folders_and_reaches_its_conversation(
         let events = db.events(&lead, 0).await?;
         let said: Vec<_> = inputs(&events).into_iter().map(|(text, _)| text).collect();
         assert_eq!(said, ["How is it going?", "And now?", "Anything else?"]);
-        assert_eq!(app.project_by_id(&id).await?.coordinator, Some(lead));
+        assert_eq!(app.project_by_id(&id).await?.coordinator.as_ref(), Some(&lead));
 
         // Its threads and those of runs stay apart.
         in_thread(&mut socket, "U1", "11.0", "11.4", "!new Fix it").await?;
@@ -199,6 +200,28 @@ async fn a_projects_own_slack_works_in_its_folders_and_reaches_its_conversation(
         slack.reply("13.0", "Checked.").await?;
         let checked = db.runs().await?.remove(0);
         assert_eq!(checked.folder(), Some(&*api));
+
+        // The welcome button goes to that same conversation, not a new run.
+        let click = json!({"type":"interactive","envelope_id":"click","payload":{
+            "type":"block_actions","api_app_id":"A1","user":{"id":"U1"},"team":{"id":"T1"},
+            "channel":{"id":"D1"},"trigger_id":"open","actions":[choices[1]]
+        }});
+        exchange(&mut socket, click).await?;
+        let mut view = slack.forms.recv().await.context("no project form")?;
+        assert_eq!(view["private_metadata"], id);
+        view["id"] = json!("V1");
+        view["state"] = json!({"values":{"task":{"value":{"value":"Ready to ship?"}}}});
+        let send = json!({"type":"interactive","envelope_id":"submit","payload":{
+            "type":"view_submission","api_app_id":"A1","user":{"id":"U1"},"team":{"id":"T1"},"view":view
+        }});
+        exchange(&mut socket, send.clone()).await?;
+        exchange(&mut socket, send).await?;
+        slack.reply("90.2", "Ready.").await?;
+        in_thread(&mut socket, "U1", "90.2", "90.3", "When?").await?;
+        slack.reply("90.2", "Friday.").await?;
+        let events = db.events(&lead, 0).await?;
+        assert_eq!(&inputs(&events)[3..], &[("Ready to ship?", ""), ("When?", "")]);
+        assert_eq!(db.runs().await?.len(), 3);
 
         // It rests with the project.
         let archive = |archived| Organize::Archive {
@@ -280,12 +303,10 @@ async fn two_slacks_keep_to_their_own_runs_until_one_is_used_for_the_others() ->
             sleep(Duration::from_millis(25)).await;
         }
         assert!(own.config.as_ref().unwrap().repos.is_empty());
-        assert!(
-            slack.post("*Acme*").await?["text"]
-                .as_str()
-                .unwrap()
-                .contains("!new")
-        );
+        let hello = slack.post("*Acme*").await?;
+        let choices = &hello["blocks"][1]["elements"];
+        assert_eq!(choices[0]["action_id"], "project");
+        assert_eq!(choices[1]["action_id"], "new");
         let listed = app.slack_connections().await?.unwrap();
         let whose: Vec<_> = listed.iter().map(|one| one.project.as_deref()).collect();
         assert_eq!(whose, [None, Some(&*id)]);

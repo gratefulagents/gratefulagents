@@ -684,11 +684,14 @@ impl Manager {
         self.sign_in().await;
         self.forget(&old.credential).await?;
         if let (Some(web), Some(config)) = (greet, status.config.clone()) {
-            let name = project.map(|project| project.title());
+            let name = project
+                .as_ref()
+                .map(|project| (id.to_owned(), project.title()));
             // The connection is saved whether or not this arrives.
             tokio::spawn(async move {
                 let repo = config.repos.first().and_then(|p| alias(p));
-                let project = name.as_deref().map(|title| kit::Project {
+                let project = name.as_ref().map(|(id, title)| kit::Project {
+                    id,
                     title,
                     conversation: config.conversation,
                 });

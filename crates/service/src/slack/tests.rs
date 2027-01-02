@@ -134,6 +134,7 @@ struct Slack {
     posts: mpsc::UnboundedReceiver<Value>,
     personal: mpsc::UnboundedReceiver<Value>,
     homes: mpsc::UnboundedReceiver<Value>,
+    forms: mpsc::UnboundedReceiver<Value>,
     web: JoinHandle<()>,
     _turn: SemaphorePermit<'static>,
 }
@@ -196,6 +197,7 @@ impl Slack {
             }
         });
         let (published, homes) = mpsc::unbounded_channel();
+        let (opened, forms) = mpsc::unbounded_channel();
         let api = Router::new().route("/mcp", mcp).fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
             let method = uri.path().trim_start_matches('/');
             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -233,6 +235,10 @@ impl Slack {
                     published.send(body).unwrap();
                     json!({"ok":true})
                 }
+                "views.open" => {
+                    opened.send(body["view"].clone()).unwrap();
+                    json!({"ok":true,"view":{"id":"V1"}})
+                }
                 "chat.stopStream" | "chat.update" | "chat.delete" | "reactions.add" | "reactions.remove"
                 | "agents.sessions.setStatus" => json!({"ok":true}),
                 _ => json!({"ok":false,"error":"unknown_method"}),
@@ -248,6 +254,7 @@ impl Slack {
             posts,
             personal,
             homes,
+            forms,
             web,
             _turn: turn,
         })

@@ -8,7 +8,7 @@ use api::{Run, Server, Status};
 use runner_core::changes::Changes;
 use serde_json::{Value, json};
 use slack_kit::actions::{self, Interaction};
-use slack_kit::output::problem;
+use slack_kit::output::{problem, project_thread};
 use uuid::Uuid;
 
 use super::input::{Link, Start};
@@ -20,6 +20,9 @@ pub(super) use slack_kit::{button, escaped, literal, on_repository};
 impl Slack<'_> {
     // Put a button or form in the same FIFO as text sent to its thread.
     async fn lane(&self, action: &str, value: &str) -> Result<String> {
+        if action == "project" {
+            return Ok(self.lead_lane());
+        }
         let thread: Option<(String, String)> = if matches!(action, "accept_task" | "reject_task") {
             sqlx::query_as("SELECT channel,thread FROM slack_proposals WHERE team=$1 AND bot=$2 AND owner=$3 AND id=$4")
                 .bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(value.parse::<i64>()?)
@@ -47,7 +50,8 @@ impl Slack<'_> {
     }
 
     pub(super) async fn interactive(&self, p: &Value, ack: &mut Value) -> Result<bool> {
-        match actions::interactive(&self.config, &self.repos, &self.im, p, ack) {
+        let project = self.kit_project().map(|p| p.id);
+        match actions::interactive(&self.config, &self.repos, project, &self.im, p, ack) {
             Interaction::Ignore => Ok(false),
             Interaction::Open => Ok(true),
             Interaction::Job { key, body } => {
@@ -69,7 +73,13 @@ impl Slack<'_> {
         let value = field(a, "value");
         let view = match field(a, "action_id") {
             "edit" => return self.edit(value.parse()?, trigger).await,
-            "resume" | "changes" | "test" | "pr" => {
+            _ if p["type"] == "shortcut" && self.project.is_some() => views::compose(
+                self.kit_project().context("No project")?,
+                &self.repos,
+                &self.branch,
+            ),
+            "project" => views::conversation(self.kit_project().context("No project")?),
+            "resume" | "changes" => {
                 let (link, run) = self.owned(value).await?;
                 if a["action_id"] == "changes" {
                     let loading = json!({"type":"modal","title":literal("Review changes"),"close":literal("Close"),
@@ -97,13 +107,6 @@ impl Slack<'_> {
                     return Ok(());
                 }
                 let mut view = views::resume(&run);
-                if let Some(text) = match field(a, "action_id") {
-                    "test" => Some(code::TESTS),
-                    "pr" => Some(code::PR),
-                    _ => None,
-                } {
-                    view["blocks"][2]["element"]["initial_value"] = json!(text);
-                }
                 self.audience(&mut view, &link);
                 view
             }
@@ -181,7 +184,18 @@ impl Slack<'_> {
                 code::check(&self.web, &link.channel).await?;
                 self.send(id, &link, task.into(), None).await?;
             }
+            "project" => {
+                let project = self
+                    .kit_project()
+                    .filter(|p| p.id == value)
+                    .context("Project changed")?;
+                let thread = project_thread(&self.web, &self.im, project, task).await?;
+                self.tell(id, &thread, &thread, task.into()).await?;
+            }
             "new" => {
+                if let Some(project) = job["project"].as_str() {
+                    ensure!(self.kit_project().is_some_and(|p| p.id == project));
+                }
                 let repo = field(job, "repo");
                 let mut branch = field(job, "branch").to_owned();
                 if branch.is_empty() && !self.repos.is_empty() {
