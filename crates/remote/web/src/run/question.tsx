@@ -13,6 +13,7 @@ import { cn } from "../ui/style.ts";
 import { Problem } from "../ui/text.tsx";
 import type { Question } from "../wire.ts";
 import { useScene, useTalk } from "./scene.tsx";
+import { SlackPreview } from "./slack.tsx";
 
 /** How long a question is there before it can be answered, so that a tap meant
     for what was in its place does not. */
@@ -24,7 +25,7 @@ export function Ask() {
   return question && <Card key={JSON.stringify(question)} {...question} />;
 }
 
-function Card({ event, asks, agent, reviewer, warning, here, about, scope, patch, yes, only }: Question) {
+function Card({ event, asks, agent, reviewer, warning, here, about, scope, slack, patch, yes, only }: Question) {
   const { id } = useScene();
   const folder = useTalk(({ run }) => run?.folder);
   const [isReady, setReady] = useState(false);
@@ -86,7 +87,11 @@ function Card({ event, asks, agent, reviewer, warning, here, about, scope, patch
             {reviewer && <Says who="Why you’re being asked" what={reviewer} />}
             {agent && <Says who="The agent says" what={agent} />}
             {(here || about) && <p className="text-small text-quiet wrap-anywhere">{about ?? where}</p>}
-            {!isSaid && scope && <Text text={scope} className="max-h-none bg-ground text-ink" />}
+            {slack ? (
+              <SlackPreview message={slack} scope={scope} />
+            ) : (
+              !isSaid && scope && <Text text={scope} className="max-h-none bg-ground text-ink" />
+            )}
             {patch && <Patch patch={patch} className="max-h-none bg-ground text-ink" />}
             {warning && <p className="text-[0.93rem] font-semibold text-pretty">{warning}</p>}
             {only && <p className="text-[0.93rem] font-semibold text-pretty">{only}</p>}

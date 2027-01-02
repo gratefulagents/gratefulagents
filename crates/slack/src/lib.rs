@@ -5,6 +5,7 @@ pub mod code;
 pub mod context;
 pub mod input;
 pub mod output;
+pub mod preview;
 pub mod probe;
 pub mod pulls;
 pub mod question;

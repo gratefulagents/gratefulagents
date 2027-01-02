@@ -209,6 +209,7 @@ impl Card {
             && !scope.to_ascii_lowercase().contains("truncated");
         if allow {
             blocks.push(section(&format!("Tool: {tool}\nReason given: {reason}")));
+            blocks.extend(slack_kit::preview::approval(&tool, &scope));
             blocks.push(json!({"type":"rich_text", "elements":[
                 {"type":"rich_text_section", "elements":[{"type":"text", "text":"Exact scope:"}]},
                 {"type":"rich_text_preformatted", "elements":[{"type":"text", "text":scope}]}

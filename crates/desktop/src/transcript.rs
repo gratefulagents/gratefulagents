@@ -627,6 +627,7 @@ impl Transcript {
                         reviewer: reviewer.map(Into::into),
                         secrets,
                         fields: None,
+                        show_arguments: false,
                         // Known once it is drawn.
                         room: px(0.),
                     }));
@@ -739,6 +740,14 @@ impl Transcript {
             }
         }
         None
+    }
+
+    pub fn toggle_arguments(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.change_tool(id, cx, |tool| {
+            if let Some(question) = &mut tool.question {
+                question.show_arguments = !question.show_arguments;
+            }
+        });
     }
 
     /// The command that the call `call` left running, and how it stands now.

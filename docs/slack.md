@@ -99,7 +99,7 @@ The agent uses [Slack's official MCP server](https://docs.slack.dev/ai/slack-mcp
 
 The bot's channel list and draft settings don't restrict your personal account. The sign-in requests public channel history and search, not private channel or DM history. Slack can combine permissions you granted the same app earlier. Tool results and outgoing messages are visible to the model and saved in the run, unlike `!search` links.
 
-The usual tool reviewer checks requests and asks you when needed. Review the recipient and message before approving. If delivery is uncertain, check Slack before asking again.
+The usual tool reviewer checks requests and asks you when needed. Chat and permission requests preview the recipient and formatted message. Workspace emoji that the app doesn't know stay as `:shortcodes:`. Check the destination and message before approving. Choose **Show arguments** in the app to see the exact request. If delivery is uncertain, check Slack before asking again.
 
 The bot still delivers the run’s answer. In a channel, your usual draft or direct reply setting applies to that answer, not to messages you ask the agent to send as you. **Sign out of personal Slack** forgets your sign-in without disconnecting the bot. **Disconnect Slack** forgets both. Neither revokes access at Slack. Deployment-managed connections remain bot-only.
 

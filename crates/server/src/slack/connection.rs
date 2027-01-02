@@ -932,6 +932,15 @@ async fn lead(server: &PgServer, project: Option<Uuid>) -> anyhow::Result<Option
     {
         return Ok(Some(5));
     }
+    // The previous listener is gone. Clear its heartbeat even if we stand
+    // back for the deployment without ever opening a socket ourselves.
+    sqlx::query(
+        "UPDATE slack_connections SET live_revision=NULL,live_at=NULL
+         WHERE project IS NOT DISTINCT FROM $1",
+    )
+    .bind(project)
+    .execute(&mut guard)
+    .await?;
     let owned;
     let settings = if let Some(settings) = managed {
         settings
@@ -957,13 +966,6 @@ async fn lead(server: &PgServer, project: Option<Uuid>) -> anyhow::Result<Option
         };
         &owned
     };
-    sqlx::query(
-        "UPDATE slack_connections SET live_revision=NULL,live_at=NULL
-         WHERE project IS NOT DISTINCT FROM $1",
-    )
-    .bind(project)
-    .execute(&mut guard)
-    .await?;
     let lease = async {
         let mut ticks = 0;
         loop {
